@@ -200,16 +200,22 @@
             try { ws = new WebSocket(d.data.socket); } catch { return; }
             consoleWs = ws;
             ws.onopen = function () {
+                console.debug('[players-widget] console ws open, authenticating');
                 ws.send(JSON.stringify({ event: 'auth', args: [d.data.token] }));
             };
             ws.onmessage = function (ev) {
                 try {
                     var msg = JSON.parse(ev.data);
-                    if (msg.event === 'console output' && msg.args && msg.args[0]) {
-                        var m = msg.args[0].match(/([\w.\-*]+) (joined|left) the game/i);
-                        if (m) {
+                    if (msg.event === 'auth success') {
+                        console.debug('[players-widget] console ws authed');
+                    } else if (msg.event === 'console output' && msg.args && msg.args[0]) {
+                        var line = msg.args[0];
+                        var join = /joined the game|logged in with entity id/i.test(line);
+                        var leave = !join && /left the game|lost connection|disconnected/i.test(line);
+                        if (join || leave) {
+                            console.debug('[players-widget] ' + (join ? 'join' : 'leave') + ' detected: ' + line);
                             if (settings.notifySound) {
-                                if (m[2].toLowerCase() === 'joined') soundJoin(); else soundLeave();
+                                if (join) soundJoin(); else soundLeave();
                             }
                             flashPill();
                             poll();
@@ -222,8 +228,12 @@
             ws.onclose = function () {
                 if (consoleWs === ws) {
                     consoleWs = null;
+                    console.debug('[players-widget] console ws closed, reconnecting in 10s');
                     setTimeout(function () { if (serverId) connectConsoleWs(); }, 10000);
                 }
+            };
+            ws.onerror = function () {
+                console.debug('[players-widget] console ws error (falling back to polling)');
             };
         }).catch(function () { /* websocket unavailable - polling still works */ });
     }
