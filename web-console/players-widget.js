@@ -24,6 +24,8 @@
         heads: true,
         showLog: true,
         notifySound: false,
+        showChat: true,
+        showServers: true,
         width: 260
     };
 
@@ -80,6 +82,14 @@
     var inputMode = null;       // {label, cmd, needs} when a command needs args
     var confirmState = null;    // {cmd, label} awaiting confirmation
     var sendFlash = null;       // 'ok' | 'fail' | null
+    var chatLog = [];           // recent in-game chat lines
+    var countHist = [];         // player-count samples for the sparkline
+    var serverList = null;      // all servers on the panel
+    var serverCounts = {};      // id -> last /players response
+    var serversFetched = 0;
+    var countsFetched = 0;
+    var openCard = null;        // player name whose card is open
+    var schedEditing = false;   // restart schedule editor open
     var cmdHistory = [];
     var histIdx = -1;
     var audioCtx = null;
@@ -219,6 +229,14 @@
                             }
                             flashPill();
                             poll();
+                        } else {
+                            // in-game chat: "<Name> message" (vanilla + most chat plugins)
+                            var chat = line.match(/<([\w.-]+)>\s*(.+)/);
+                            if (chat && settings.showChat) {
+                                chatLog.push({ name: chat[1], text: chat[2], ts: Date.now() / 1000 });
+                                if (chatLog.length > 30) chatLog.shift();
+                                if (expanded) renderPill();
+                            }
                         }
                     } else if (msg.event === 'token expiring' || msg.event === 'token expired') {
                         connectConsoleWs(); // refresh credentials
@@ -294,6 +312,151 @@
         });
     }
 
+    function sendPower(signal, cb) {
+        var xsrf = (document.cookie.match(/XSRF-TOKEN=([^;]+)/) || [])[1];
+        fetch('/api/client/servers/' + serverId + '/power', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {
+                'Content-Type': 'application/json',
+                'Accept': 'application/json',
+                'X-XSRF-TOKEN': xsrf ? decodeURIComponent(xsrf) : ''
+            },
+            body: JSON.stringify({ signal: signal })
+        }).then(function (r) {
+            if (cb) cb(r.ok || r.status === 204);
+        }).catch(function () {
+            if (cb) cb(false);
+        });
+    }
+
+    // ---------- scheduled restart (client-side, fires while panel is open) ----------
+
+    function schedKey() { return 'pw_restart_' + serverId; }
+
+    function loadSched() {
+        try {
+            return Object.assign(
+                { enabled: false, time: '04:00', warn: true, lastFired: '', warned: '' },
+                JSON.parse(localStorage.getItem(schedKey()) || '{}')
+            );
+        } catch {
+            return { enabled: false, time: '04:00', warn: true, lastFired: '', warned: '' };
+        }
+    }
+
+    function saveSched(s) {
+        localStorage.setItem(schedKey(), JSON.stringify(s));
+    }
+
+    function checkSchedule() {
+        var s = loadSched();
+        if (!s.enabled || !s.time) return;
+        var now = new Date();
+        var today = now.toDateString();
+        var hm = String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
+
+        if (s.warn && s.warned !== today) {
+            var parts = s.time.split(':');
+            var warnAt = new Date(now);
+            warnAt.setHours(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, 0, 0);
+            var whm = String(warnAt.getHours()).padStart(2, '0') + ':' + String(warnAt.getMinutes()).padStart(2, '0');
+            if (hm === whm) {
+                s.warned = today;
+                saveSched(s);
+                execCmd('say Server restarting in 1 minute!');
+                return;
+            }
+        }
+        if (hm === s.time && s.lastFired !== today) {
+            s.lastFired = today;
+            saveSched(s);
+            sendPower('restart', function (ok) {
+                if (!ok) execCmd('say Scheduled restart failed - check panel');
+            });
+        }
+    }
+
+    // ---------- per-player notes (localStorage) ----------
+
+    function getNote(name) {
+        try {
+            var notes = JSON.parse(localStorage.getItem('pw_notes') || '{}');
+            return notes[serverId + ':' + name] || '';
+        } catch {
+            return '';
+        }
+    }
+
+    function setNote(name, text) {
+        var notes;
+        try { notes = JSON.parse(localStorage.getItem('pw_notes') || '{}'); } catch { notes = {}; }
+        notes[serverId + ':' + name] = text;
+        localStorage.setItem('pw_notes', JSON.stringify(notes));
+    }
+
+    // ---------- multi-server overview ----------
+
+    function fetchServers() {
+        if (serversFetched && Date.now() - serversFetched < 60000) return;
+        serversFetched = Date.now();
+        fetch('/api/client', { credentials: 'same-origin', headers: { 'Accept': 'application/json' } })
+            .then(function (r) { return r.ok ? r.json() : null; })
+            .then(function (d) {
+                if (!d || !d.data) return;
+                serverList = d.data.map(function (s) {
+                    return { id: s.attributes.identifier, name: s.attributes.name };
+                });
+                refreshServerCounts();
+            })
+            .catch(function () { /* panel API unavailable */ });
+    }
+
+    function refreshServerCounts() {
+        if (!serverList || Date.now() - countsFetched < 30000) return;
+        countsFetched = Date.now();
+        serverList.forEach(function (srv) {
+            if (srv.id === serverId) return; // current server polled separately
+            fetch(API_BASE + '/players/' + srv.id)
+                .then(function (r) { return r.ok ? r.json() : null; })
+                .then(function (d) {
+                    if (d) { serverCounts[srv.id] = d; if (expanded) renderPill(); }
+                })
+                .catch(function () { /* skip */ });
+        });
+    }
+
+    // ---------- sparkline ----------
+
+    function recordCount(online) {
+        var last = countHist[countHist.length - 1];
+        if (last && Date.now() - last.t < 4000) return;
+        countHist.push({ t: Date.now(), v: online });
+        if (countHist.length > 120) countHist.shift();
+        try { localStorage.setItem('pw_hist_' + serverId, JSON.stringify(countHist.slice(-120))); } catch { /* full */ }
+    }
+
+    function loadCountHist() {
+        try {
+            countHist = JSON.parse(localStorage.getItem('pw_hist_' + serverId) || '[]');
+        } catch {
+            countHist = [];
+        }
+    }
+
+    function sparklineSvg() {
+        if (countHist.length < 2) return '';
+        var max = Math.max.apply(null, countHist.map(function (p) { return p.v; }).concat([1]));
+        var n = countHist.length;
+        var pts = countHist.map(function (p, i) {
+            return (i / (n - 1) * 100).toFixed(1) + ',' + (24 - (p.v / max) * 20).toFixed(1);
+        }).join(' ');
+        return '<svg viewBox="0 0 100 26" preserveAspectRatio="none" ' +
+            'style="width:100%;height:26px;display:block;" title="Player count, last ' + n + ' samples">' +
+            '<polyline points="0,26 ' + pts + ' 100,26" fill="rgba(59,130,246,0.15)" stroke="none"/>' +
+            '<polyline points="' + pts + '" fill="none" stroke="#3b82f6" stroke-width="1.5"/></svg>';
+    }
+
     // ---------- players pill ----------
 
     function applyPillStyle() {
@@ -357,6 +520,7 @@
         var safe = esc(detail.name);
         var time = detail.seconds != null ? fmtDur(detail.seconds) : '';
         var menuOpen = openMenu === detail.name;
+        var cardOpen = openCard === detail.name;
 
         var html = '<div style="display:flex;align-items:center;gap:7px;padding:4px 10px;" class="pw-no-toggle">' +
             (settings.heads
@@ -364,7 +528,9 @@
                   'width="20" height="20" alt="" style="border-radius:4px;flex-shrink:0;" ' +
                   'onerror="this.style.display=\'none\'">'
                 : '') +
-            '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + safe + '</span>' +
+            '<span data-act="card" data-name="' + safe + '" title="Player card" style="overflow:hidden;' +
+            'text-overflow:ellipsis;white-space:nowrap;cursor:pointer;' +
+            (cardOpen ? 'color:#93c5fd;' : '') + '">' + safe + '</span>' +
             '<span style="margin-left:auto;color:#9ca3af;font-size:11px;flex-shrink:0;">' + time + '</span>' +
             '<button type="button" data-act="menu" data-name="' + safe + '" title="Commands" style="' +
             'flex-shrink:0;font-size:9px;font-weight:700;padding:2px 6px;border-radius:5px;' +
@@ -384,7 +550,37 @@
             }
             html += '</div>';
         }
+
+        if (cardOpen) html += playerCard(detail.name);
         return html;
+    }
+
+    function playerCard(name) {
+        var safe = esc(name);
+        var d = lastData || {};
+        var st = (d.stats && d.stats[name]) || {};
+        var joined = (d.player_details || []).filter(function (p) { return p.name === name; })[0];
+        var stat = function (label, val) {
+            return '<div style="display:flex;justify-content:space-between;font-size:10px;padding:2px 0;">' +
+                '<span style="color:#6b7280;">' + label + '</span><span style="color:#d1d5db;">' + val + '</span></div>';
+        };
+        return '<div class="pw-no-toggle" style="margin:2px 10px 6px;padding:8px 10px;background:#0b1220;' +
+            'border:1px solid rgba(255,255,255,0.1);border-radius:8px;">' +
+            '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">' +
+            '<img src="https://minotar.net/helm/' + encodeURIComponent(safe) + '/32.png" width="32" height="32" ' +
+            'alt="" style="border-radius:6px;" onerror="this.style.display=\'none\'">' +
+            '<div><div style="font-weight:700;font-size:12px;color:#e5e7eb;">' + safe + '</div>' +
+            '<div style="font-size:10px;color:#22c55e;">Online' +
+            (joined && joined.seconds != null ? ' \u00B7 ' + fmtDur(joined.seconds) + ' session' : '') + '</div></div></div>' +
+            stat('Joins', st.joins != null ? st.joins : '—') +
+            stat('Total playtime', st.total_seconds != null ? fmtDur(st.total_seconds) : '—') +
+            stat('First seen', st.first_seen ? fmtAgo(st.first_seen) : '—') +
+            stat('Last seen', st.last_seen ? fmtAgo(st.last_seen) : '—') +
+            '<div style="font-size:9px;color:#6b7280;margin:6px 0 2px;letter-spacing:0.5px;">NOTES</div>' +
+            '<textarea data-note="' + safe + '" rows="2" placeholder="Private admin notes..." ' +
+            'style="width:100%;box-sizing:border-box;background:#1f2937;color:#e5e7eb;font-size:11px;' +
+            'border:1px solid rgba(255,255,255,0.15);border-radius:6px;padding:5px 7px;resize:vertical;">' +
+            esc(getNote(name)) + '</textarea></div>';
     }
 
     function logRow(ev) {
@@ -432,6 +628,11 @@
                     (d.version ? ' \u00B7 ' + esc(d.version) : '') + '</div>';
             }
 
+            var spark = sparklineSvg();
+            if (spark) {
+                html += '<div class="pw-no-toggle" style="padding:0 10px 4px;opacity:0.9;">' + spark + '</div>';
+            }
+
             // Confirm dialog for destructive commands
             if (confirmState) {
                 html += '<div class="pw-no-toggle" style="margin:0 10px 6px;padding:8px 10px;' +
@@ -468,6 +669,21 @@
                     'border-top:1px solid rgba(255,255,255,0.08);">Server offline or not reachable</div>';
             }
 
+            if (settings.showChat && chatLog.length) {
+                html += '<div class="pw-no-toggle" style="border-top:1px solid rgba(255,255,255,0.08);' +
+                    'padding:6px 0 4px;"><div style="padding:0 10px 3px;font-size:10px;font-weight:700;' +
+                    'letter-spacing:1px;color:#6b7280;">CHAT</div>' +
+                    '<div id="pw-chat" style="max-height:' + (isMobile() ? '90px' : '120px') + ';overflow-y:auto;">';
+                for (var c = 0; c < chatLog.length; c++) {
+                    var msg = chatLog[c];
+                    html += '<div style="padding:2px 10px;font-size:11px;color:#d1d5db;line-height:1.4;' +
+                        'overflow-wrap:anywhere;" title="' + fmtClock(msg.ts) + '">' +
+                        '<span style="color:#93c5fd;font-weight:600;">' + esc(msg.name) + '</span>' +
+                        '<span style="color:#6b7280;">: </span>' + esc(msg.text) + '</div>';
+                }
+                html += '</div></div>';
+            }
+
             if (settings.showLog && d && d.log && d.log.length) {
                 html += '<div class="pw-no-toggle" style="border-top:1px solid rgba(255,255,255,0.08);' +
                     'padding:6px 0 4px;"><div style="padding:0 10px 3px;font-size:10px;font-weight:700;' +
@@ -477,6 +693,58 @@
                 for (var j = 0; j < log.length; j++) html += logRow(log[j]);
                 html += '</div></div>';
             }
+
+            if (settings.showServers && serverList && serverList.length > 1) {
+                html += '<div class="pw-no-toggle" style="border-top:1px solid rgba(255,255,255,0.08);' +
+                    'padding:6px 0 4px;"><div style="padding:0 10px 3px;font-size:10px;font-weight:700;' +
+                    'letter-spacing:1px;color:#6b7280;">NETWORK</div>' +
+                    '<div style="max-height:100px;overflow-y:auto;">';
+                for (var si = 0; si < serverList.length; si++) {
+                    var srv = serverList[si];
+                    if (srv.id === serverId) continue;
+                    var sd = serverCounts[srv.id];
+                    var sOnline = sd && sd.status === 'online';
+                    html += '<div data-act="goto" data-srv="' + srv.id + '" title="Open server" ' +
+                        'style="display:flex;align-items:center;gap:6px;padding:3px 10px;font-size:11px;' +
+                        'cursor:pointer;" onmouseover="this.style.background=\'rgba(255,255,255,0.05)\'" ' +
+                        'onmouseout="this.style.background=\'none\'">' +
+                        '<span style="width:6px;height:6px;border-radius:50%;flex-shrink:0;background:' +
+                        (sOnline ? '#22c55e' : '#4b5563') + ';"></span>' +
+                        '<span style="color:#d1d5db;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' +
+                        esc(srv.name) + '</span>' +
+                        '<span style="margin-left:auto;color:#6b7280;flex-shrink:0;">' +
+                        (sOnline ? sd.online + '/' + sd.max : 'off') + '</span></div>';
+                }
+                html += '</div></div>';
+            }
+
+            // Scheduled auto-restart
+            var sched = loadSched();
+            html += '<div class="pw-no-toggle" style="border-top:1px solid rgba(255,255,255,0.08);' +
+                'padding:5px 10px;font-size:10px;color:#6b7280;display:flex;align-items:center;gap:6px;">' +
+                '<span title="Scheduled daily restart - fires while this panel tab is open">' +
+                'AUTO-RESTART</span>';
+            if (schedEditing) {
+                html += '<input id="pw-sched-time" type="time" value="' + sched.time + '" ' +
+                    'style="background:#1f2937;color:#e5e7eb;border:1px solid rgba(255,255,255,0.15);' +
+                    'border-radius:4px;padding:1px 4px;font-size:10px;">' +
+                    '<label style="display:flex;align-items:center;gap:3px;cursor:pointer;">' +
+                    '<input id="pw-sched-warn" type="checkbox"' + (sched.warn ? ' checked' : '') + '>warn</label>' +
+                    '<button type="button" data-act="sched-save" style="margin-left:auto;background:#2563eb;' +
+                    'border:none;color:#fff;border-radius:4px;padding:2px 7px;cursor:pointer;font-size:10px;' +
+                    'font-weight:700;">SAVE</button>';
+            } else {
+                html += '<span style="color:' + (sched.enabled ? '#22c55e' : '#6b7280') + ';">' +
+                    (sched.enabled ? 'daily ' + sched.time : 'off') + '</span>' +
+                    '<button type="button" data-act="sched-edit" style="margin-left:auto;background:none;' +
+                    'border:1px solid rgba(255,255,255,0.15);color:#9ca3af;border-radius:4px;padding:1px 6px;' +
+                    'cursor:pointer;font-size:10px;">EDIT</button>' +
+                    '<button type="button" data-act="sched-toggle" style="background:none;' +
+                    'border:1px solid rgba(255,255,255,0.15);color:' + (sched.enabled ? '#fca5a5' : '#86efac') +
+                    ';border-radius:4px;padding:1px 6px;cursor:pointer;font-size:10px;">' +
+                    (sched.enabled ? 'OFF' : 'ON') + '</button>';
+            }
+            html += '</div>';
 
             // Command bar: quick-command dropdown + input
             var modeLabel = inputMode ? inputMode.label + (inputMode.needs === 'target' ? ': target player' : '') : null;
@@ -506,6 +774,13 @@
 
         w.innerHTML = html;
         bindActions(w);
+        var chatEl = w.querySelector('#pw-chat');
+        if (chatEl) chatEl.scrollTop = chatEl.scrollHeight;
+        w.querySelectorAll('[data-note]').forEach(function (ta) {
+            ta.addEventListener('input', function () { setNote(this.getAttribute('data-note'), this.value); });
+            ta.addEventListener('click', function (e) { e.stopPropagation(); });
+        });
+        if (expanded) fetchServers();
         positionGear();
     }
 
@@ -542,6 +817,32 @@
                     renderPill();
                 } else if (act === 'clearmode') {
                     inputMode = null;
+                    renderPill();
+                } else if (act === 'card') {
+                    openCard = openCard === name ? null : name;
+                    openMenu = null;
+                    renderPill();
+                } else if (act === 'goto') {
+                    window.location.href = '/server/' + this.getAttribute('data-srv');
+                } else if (act === 'sched-edit') {
+                    schedEditing = true;
+                    renderPill();
+                } else if (act === 'sched-toggle') {
+                    var s0 = loadSched();
+                    s0.enabled = !s0.enabled;
+                    saveSched(s0);
+                    renderPill();
+                } else if (act === 'sched-save') {
+                    var s1 = loadSched();
+                    var timeEl = w.querySelector('#pw-sched-time');
+                    var warnEl = w.querySelector('#pw-sched-warn');
+                    if (timeEl && timeEl.value) s1.time = timeEl.value;
+                    s1.warn = warnEl ? warnEl.checked : true;
+                    s1.enabled = true;
+                    s1.lastFired = '';
+                    s1.warned = '';
+                    saveSched(s1);
+                    schedEditing = false;
                     renderPill();
                 } else if (act === 'sendmsg') {
                     var input = w.querySelector('#pw-msg-input');
@@ -616,9 +917,18 @@
 
     function poll() {
         if (!serverId) return;
+        checkSchedule();
+        refreshServerCounts();
         fetch(API_BASE + '/players/' + serverId)
             .then(function (r) { return r.ok ? r.json() : null; })
-            .then(function (d) { if (d) { lastData = d; checkJoins(d); } renderPill(); })
+            .then(function (d) {
+                if (d) {
+                    lastData = d;
+                    checkJoins(d);
+                    recordCount(d.status === 'online' ? d.online : 0);
+                }
+                renderPill();
+            })
             .catch(function () { renderPill(); /* show last known / offline state */ });
     }
 
@@ -634,8 +944,11 @@
         lastData = null;
         lastNames = [];
         openMenu = null;
+        openCard = null;
         inputMode = null;
         confirmState = null;
+        schedEditing = false;
+        chatLog = [];
     }
 
     // ---------- settings gear + modal ----------
@@ -739,6 +1052,8 @@
             settingRow('Auto-expand player list', toggleHtml('pw-autoexpand')) +
             settingRow('Show skin heads', toggleHtml('pw-heads')) +
             settingRow('Show activity log', toggleHtml('pw-showlog')) +
+            settingRow('Show live chat', toggleHtml('pw-showchat')) +
+            settingRow('Show network servers', toggleHtml('pw-showservers')) +
             settingRow('Join/leave sounds', toggleHtml('pw-sound')) +
 
             '<div style="padding-top:12px;color:#6b7280;font-size:11px;">Settings save instantly and are ' +
@@ -777,6 +1092,14 @@
             settings.showLog = this.checked;
             applySettings();
         });
+        modal.querySelector('#pw-showchat').addEventListener('change', function () {
+            settings.showChat = this.checked;
+            applySettings();
+        });
+        modal.querySelector('#pw-showservers').addEventListener('change', function () {
+            settings.showServers = this.checked;
+            applySettings();
+        });
         modal.querySelector('#pw-sound').addEventListener('change', function () {
             settings.notifySound = this.checked;
             applySettings();
@@ -798,6 +1121,8 @@
         modal.querySelector('#pw-autoexpand').checked = settings.autoExpand;
         modal.querySelector('#pw-heads').checked = settings.heads;
         modal.querySelector('#pw-showlog').checked = settings.showLog;
+        modal.querySelector('#pw-showchat').checked = settings.showChat;
+        modal.querySelector('#pw-showservers').checked = settings.showServers;
         modal.querySelector('#pw-sound').checked = settings.notifySound;
         modal.querySelectorAll('.pw-pos-btn').forEach(function (btn) {
             var active = btn.getAttribute('data-pos') === settings.position;
@@ -833,6 +1158,7 @@
         serverId = id;
         if (serverId) {
             expanded = settings.autoExpand;
+            loadCountHist();
             renderPill();
             poll();
             restartPoll();

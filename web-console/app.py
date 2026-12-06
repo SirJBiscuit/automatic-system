@@ -353,22 +353,29 @@ def update_tracker(server_id, names):
     names = set(names) if names is not None else set()
 
     with tracker_lock:
-        t = player_tracker.setdefault(server_id, {'online': {}, 'last_seen': {}, 'log': []})
+        t = player_tracker.setdefault(server_id, {'online': {}, 'last_seen': {}, 'log': [], 'stats': {}})
+        stats = t.setdefault('stats', {})
         online = t['online']
         changed = False
 
         for name in names:
             if name not in online:
                 online[name] = now
+                st = stats.setdefault(name, {'joins': 0, 'total_seconds': 0, 'first_seen': now})
+                st['joins'] = st.get('joins', 0) + 1
+                st.setdefault('first_seen', now)
                 t['log'].append({'name': name, 'event': 'join', 'ts': now})
                 changed = True
             t['last_seen'][name] = now
 
         for name in list(online):
             if name not in names:
+                session = round(now - online.pop(name))
+                stats.setdefault(name, {'joins': 0, 'total_seconds': 0, 'first_seen': now})
+                stats[name]['total_seconds'] = stats[name].get('total_seconds', 0) + session
                 t['log'].append({
                     'name': name, 'event': 'leave', 'ts': now,
-                    'session_seconds': round(now - online.pop(name))
+                    'session_seconds': session
                 })
                 changed = True
 
@@ -424,12 +431,13 @@ def players_data(server_id):
             data = {'status': 'offline', 'online': 0, 'max': 0, 'players': []}
         player_cache[server_id] = {'data': data, 'fetched': time.time()}
 
-    # Merge in tracked activity (join times, sessions)
+    # Merge in tracked activity (join times, sessions, lifetime stats)
     with tracker_lock:
-        t = player_tracker.get(server_id, {'online': {}, 'last_seen': {}, 'log': []})
+        t = player_tracker.get(server_id, {'online': {}, 'last_seen': {}, 'log': [], 'stats': {}})
         online_map = dict(t['online'])
         log_tail = t['log'][-15:]
         last_seen = dict(t['last_seen'])
+        raw_stats = dict(t.get('stats', {}))
 
     now = time.time()
     data = dict(data)
@@ -439,6 +447,16 @@ def players_data(server_id):
     ]
     data['log'] = log_tail
     data['last_seen'] = last_seen
+    # Lifetime stats per player - active session counted into total_seconds
+    data['stats'] = {
+        name: {
+            'joins': st.get('joins', 0),
+            'first_seen': st.get('first_seen'),
+            'last_seen': last_seen.get(name),
+            'total_seconds': st.get('total_seconds', 0) + (round(now - online_map[name]) if name in online_map else 0)
+        }
+        for name, st in raw_stats.items()
+    }
     return data
 
 
