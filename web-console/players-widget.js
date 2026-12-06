@@ -399,7 +399,7 @@
                     'border-top:1px solid rgba(255,255,255,0.08);">Server offline or not reachable</div>';
             }
 
-            if (settings.showLog && d.log && d.log.length) {
+            if (settings.showLog && d && d.log && d.log.length) {
                 html += '<div class="pw-no-toggle" style="border-top:1px solid rgba(255,255,255,0.08);' +
                     'padding:6px 0 4px;"><div style="padding:0 10px 3px;font-size:10px;font-weight:700;' +
                     'letter-spacing:1px;color:#6b7280;">RECENT</div>' +
@@ -550,8 +550,8 @@
         if (!serverId) return;
         fetch(API_BASE + '/players/' + serverId)
             .then(function (r) { return r.ok ? r.json() : null; })
-            .then(function (d) { if (d) { lastData = d; checkJoins(d); renderPill(); } })
-            .catch(function () { /* keep last known state */ });
+            .then(function (d) { if (d) { lastData = d; checkJoins(d); } renderPill(); })
+            .catch(function () { renderPill(); /* show last known / offline state */ });
     }
 
     function restartPoll() {
