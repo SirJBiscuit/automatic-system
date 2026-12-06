@@ -44,12 +44,14 @@ if [ ! -f "$WRAPPER.backup" ]; then
     echo -e "${GREEN}✓${NC} Backed up wrapper.blade.php"
 fi
 
-# Idempotent script tag injection before </body>
-if ! grep -q "players-widget.js" "$WRAPPER"; then
-    sed -i '/<\/body>/i \    <script src="{{ asset('"'"'themes/pterodactyl/js/players-widget.js'"'"') }}"></script>' "$WRAPPER"
-    echo -e "${GREEN}✓${NC} Injected script tag into wrapper.blade.php"
+# Script tag with cache-busting version (browsers cache the JS aggressively)
+WIDGET_VERSION=$(date +%Y%m%d%H%M)
+if grep -q "players-widget.js" "$WRAPPER"; then
+    sed -i -E "s|players-widget\.js'\) \}\}(\?v=[0-9]+)?|players-widget.js') }}?v=$WIDGET_VERSION|g" "$WRAPPER"
+    echo -e "${GREEN}✓${NC} Bumped widget cache-bust version to $WIDGET_VERSION"
 else
-    echo -e "${YELLOW}ℹ${NC} Script tag already present in wrapper.blade.php"
+    sed -i '/<\/body>/i \    <script src="{{ asset('"'"'themes/pterodactyl/js/players-widget.js'"'"') }}?v='"$WIDGET_VERSION"'"></script>' "$WRAPPER"
+    echo -e "${GREEN}✓${NC} Injected script tag into wrapper.blade.php"
 fi
 
 # Clear compiled views so the injection takes effect
