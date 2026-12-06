@@ -295,15 +295,11 @@ def fetch_server_players(server_id):
     }
 
 
-@app.route('/api/servers/<server_id>/players')
-def get_players(server_id):
-    """Get online player count/names via Minecraft Server List Ping"""
-    if not check_auth():
-        return jsonify({'error': 'Unauthorized'}), 401
-
+def players_data(server_id):
+    """Return cached-or-fresh player data dict for a server."""
     cached = player_cache.get(server_id)
     if cached and time.time() - cached['fetched'] < PLAYER_CACHE_TTL:
-        return jsonify(cached['data'])
+        return cached['data']
 
     try:
         data = fetch_server_players(server_id)
@@ -312,7 +308,27 @@ def get_players(server_id):
         data = {'status': 'offline', 'online': 0, 'max': 0, 'players': []}
 
     player_cache[server_id] = {'data': data, 'fetched': time.time()}
-    return jsonify(data)
+    return data
+
+
+@app.route('/api/servers/<server_id>/players')
+def get_players(server_id):
+    """Get online player count/names via Minecraft Server List Ping"""
+    if not check_auth():
+        return jsonify({'error': 'Unauthorized'}), 401
+    return jsonify(players_data(server_id))
+
+
+@app.route('/api/public/players/<server_id>')
+def get_players_public(server_id):
+    """Unauthenticated player query for the panel-injected widget.
+
+    Exposes only online count + visible player names - nothing sensitive.
+    CORS is open so the Pterodactyl panel page (different origin) can call it.
+    """
+    resp = jsonify(players_data(server_id))
+    resp.headers['Access-Control-Allow-Origin'] = '*'
+    return resp
 
 @app.route('/api/system/stats')
 def get_system_stats():
