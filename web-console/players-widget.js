@@ -83,6 +83,7 @@
     var cmdHistory = [];
     var histIdx = -1;
     var audioCtx = null;
+    var consoleWs = null;
 
     // ---------- settings ----------
 
@@ -150,9 +151,19 @@
 
     // ---------- sounds ----------
 
+    function unlockAudio() {
+        try {
+            if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+        } catch { /* audio unavailable */ }
+    }
+    document.addEventListener('pointerdown', unlockAudio);
+    document.addEventListener('keydown', unlockAudio);
+
     function tone(freq, dur, delay) {
         try {
             if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            if (audioCtx.state === 'suspended') audioCtx.resume();
             var osc = audioCtx.createOscillator();
             var gain = audioCtx.createGain();
             osc.type = 'sine';
@@ -168,6 +179,54 @@
 
     function soundJoin() { tone(660, 0.15); tone(880, 0.2, 0.12); }
     function soundLeave() { tone(440, 0.15); tone(330, 0.2, 0.12); }
+
+    function flashPill() {
+        if (!pill) return;
+        pill.style.boxShadow = '0 0 14px rgba(34,197,94,0.7)';
+        setTimeout(function () { if (pill) pill.style.boxShadow = '0 4px 12px rgba(0,0,0,0.4)'; }, 1200);
+    }
+
+    // Instant join/leave detection via the panel's Wings console websocket —
+    // the same stream the console page uses. Fires the moment the server
+    // logs "X joined/left the game" instead of waiting for the next poll.
+    function connectConsoleWs() {
+        if (consoleWs) { try { consoleWs.close(); } catch { /* ignore */ } consoleWs = null; }
+        fetch('/api/client/servers/' + serverId + '/websocket', {
+            credentials: 'same-origin',
+            headers: { 'Accept': 'application/json' }
+        }).then(function (r) { return r.ok ? r.json() : null; }).then(function (d) {
+            if (!d || !d.data || !d.data.socket) return;
+            var ws;
+            try { ws = new WebSocket(d.data.socket); } catch { return; }
+            consoleWs = ws;
+            ws.onopen = function () {
+                ws.send(JSON.stringify({ event: 'auth', args: [d.data.token] }));
+            };
+            ws.onmessage = function (ev) {
+                try {
+                    var msg = JSON.parse(ev.data);
+                    if (msg.event === 'console output' && msg.args && msg.args[0]) {
+                        var m = msg.args[0].match(/([\w.\-*]+) (joined|left) the game/i);
+                        if (m) {
+                            if (settings.notifySound) {
+                                if (m[2].toLowerCase() === 'joined') soundJoin(); else soundLeave();
+                            }
+                            flashPill();
+                            poll();
+                        }
+                    } else if (msg.event === 'token expiring' || msg.event === 'token expired') {
+                        connectConsoleWs(); // refresh credentials
+                    }
+                } catch { /* malformed frame */ }
+            };
+            ws.onclose = function () {
+                if (consoleWs === ws) {
+                    consoleWs = null;
+                    setTimeout(function () { if (serverId) connectConsoleWs(); }, 10000);
+                }
+            };
+        }).catch(function () { /* websocket unavailable - polling still works */ });
+    }
 
     // ---------- console commands via the panel's own client API ----------
 
@@ -535,10 +594,7 @@
         if (lastNames.length || document.hasFocus()) {
             if (joined.length) {
                 if (settings.notifySound) soundJoin();
-                if (pill) {
-                    pill.style.boxShadow = '0 0 14px rgba(34,197,94,0.7)';
-                    setTimeout(function () { if (pill) pill.style.boxShadow = '0 4px 12px rgba(0,0,0,0.4)'; }, 1200);
-                }
+                flashPill();
             } else if (left.length && settings.notifySound) {
                 soundLeave();
             }
@@ -563,6 +619,7 @@
 
     function stop() {
         if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        if (consoleWs) { try { consoleWs.close(); } catch { /* ignore */ } consoleWs = null; }
         if (pill) { pill.remove(); pill = null; }
         lastData = null;
         lastNames = [];
@@ -769,6 +826,7 @@
             renderPill();
             poll();
             restartPoll();
+            connectConsoleWs();
         }
     }, ROUTE_CHECK_MS);
 })();
