@@ -330,7 +330,7 @@
 
     function poll() {
         if (!serverId) return;
-        fetch(API_BASE + '/api/public/players/' + serverId)
+        fetch(API_BASE + '/players/' + serverId)
             .then(function (r) { return r.ok ? r.json() : null; })
             .then(function (d) { if (d) { lastData = d; renderPill(); } })
             .catch(function () { /* keep last known state */ });

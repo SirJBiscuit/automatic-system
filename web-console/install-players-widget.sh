@@ -4,18 +4,19 @@
 #
 # Adds a floating "PLAYERS n / max" pill on server console pages that expands to
 # show player names + skin heads. Data comes from the web console's public
-# /api/public/players/<server_id> endpoint (Minecraft Server List Ping).
+# /api/public/players/<server_id> endpoint, reached same-origin via an nginx
+# /player-api/ proxy added to the panel site (no separate hostname needed).
 #
 # Usage:
-#   sudo ./install-players-widget.sh [api-base-url]
-#   sudo PLAYERS_API_URL=https://web.cloudmc.online ./install-players-widget.sh
+#   sudo ./install-players-widget.sh [api-base]   # default: /player-api (same-origin)
 #
 # NOTE: Panel updates overwrite wrapper.blade.php - re-run this script after updating.
 
 set -e
 
 PANEL_DIR="${PANEL_DIR:-/var/www/pterodactyl}"
-API_URL="${1:-${PLAYERS_API_URL:-https://web.cloudmc.online}}"
+API_URL="${1:-${PLAYERS_API_URL:-/player-api}}"
+API_BACKEND="${API_BACKEND:-http://127.0.0.1:8081/api/public/}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 JS_SRC="$SCRIPT_DIR/players-widget.js"
 JS_DEST_DIR="$PANEL_DIR/public/themes/pterodactyl/js"
@@ -55,6 +56,31 @@ fi
 cd "$PANEL_DIR"
 php artisan view:clear
 echo -e "${GREEN}✓${NC} Cleared view cache"
+
+# Same-origin nginx proxy: /player-api/ -> web console's /api/public/
+# This avoids CORS, DNS and tunnel issues entirely.
+if [ "$API_URL" = "/player-api" ]; then
+    PANEL_NGINX=$(grep -rl "pterodactyl" /etc/nginx/sites-enabled/ /etc/nginx/conf.d/ 2>/dev/null | head -1)
+    if [ -n "$PANEL_NGINX" ]; then
+        if ! grep -q "player-api" "$PANEL_NGINX"; then
+            cp "$PANEL_NGINX" "$PANEL_NGINX.bak.$(date +%Y%m%d_%H%M%S)"
+            sed -i '/location \/ {/i\    location /player-api/ {\n        proxy_pass '"$API_BACKEND"';\n        proxy_http_version 1.1;\n        proxy_set_header Host $host;\n    }\n' "$PANEL_NGINX"
+            if nginx -t 2>/dev/null; then
+                systemctl reload nginx
+                echo -e "${GREEN}✓${NC} Added /player-api/ proxy to $PANEL_NGINX and reloaded nginx"
+            else
+                cp "$PANEL_NGINX.bak."* "$PANEL_NGINX" 2>/dev/null || true
+                echo -e "${RED}✗ nginx config test failed - reverted. Check $PANEL_NGINX${NC}"
+            fi
+        else
+            echo -e "${YELLOW}ℹ${NC} /player-api/ proxy already present in $PANEL_NGINX"
+        fi
+    else
+        echo -e "${YELLOW}⚠${NC} Could not find panel nginx config - widget will fetch $API_URL directly."
+        echo "  If the pill shows '--', add this inside the panel's nginx server block:"
+        echo "    location /player-api/ { proxy_pass $API_BACKEND; }"
+    fi
+fi
 
 echo ""
 echo -e "${GREEN}Done!${NC} Open the panel, go to a Minecraft server's console page,"
