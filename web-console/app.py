@@ -9,6 +9,9 @@ from flask_socketio import SocketIO, emit
 from werkzeug.middleware.proxy_fix import ProxyFix
 import requests
 import os
+import socket
+import struct
+import time
 from datetime import datetime
 import secrets
 import logging
@@ -36,6 +39,14 @@ WEB_PASSWORD = os.getenv('WEB_PASSWORD', 'changeme')
 
 # Active WebSocket connections for console streaming
 active_console_connections = {}
+
+# Player query config
+GAME_HOST_OVERRIDE = os.getenv('GAME_HOST_OVERRIDE', '')  # Force a host for MC pings (e.g. if console runs off-host)
+PLAYER_CACHE_TTL = 15   # seconds between SLP re-queries per server
+ALLOC_CACHE_TTL = 60    # seconds between allocation lookups per server
+
+player_cache = {}   # server_id -> {'data': {...}, 'fetched': float}
+alloc_cache = {}    # server_id -> {'alloc': (ip, port), 'fetched': float}
 
 # API Headers
 headers = {
@@ -184,30 +195,124 @@ def send_command(server_id):
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
+def _pack_varint(value):
+    """Encode an int as a Minecraft VarInt"""
+    out = b''
+    v = value & 0xFFFFFFFF
+    while True:
+        byte = v & 0x7F
+        v >>= 7
+        out += bytes([byte | 0x80]) if v else bytes([byte])
+        if not v:
+            return out
+
+
+def _read_varint(f):
+    """Read a VarInt from a socket file"""
+    num = 0
+    for i in range(5):
+        byte = f.read(1)
+        if not byte:
+            raise IOError('Connection closed while reading VarInt')
+        num |= (byte[0] & 0x7F) << (7 * i)
+        if not byte[0] & 0x80:
+            return num
+    raise IOError('VarInt too long')
+
+
+def query_minecraft_status(host, port, timeout=3):
+    """Minecraft Server List Ping. Returns the decoded status JSON dict."""
+    handshake = (
+        b'\x00'
+        + _pack_varint(767)
+        + _pack_varint(len(host)) + host.encode()
+        + struct.pack('>H', int(port))
+        + b'\x01'
+    )
+    handshake = _pack_varint(len(handshake)) + handshake
+
+    with socket.create_connection((host, int(port)), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall(handshake + b'\x01\x00')
+        f = sock.makefile('rb')
+        _read_varint(f)  # packet length
+        if _read_varint(f) != 0:
+            raise IOError('Unexpected SLP packet id')
+        return json_lib.loads(f.read(_read_varint(f)))
+
+
+def get_server_allocation(server_id):
+    """Get the server's default allocation (ip, port) from Pterodactyl, cached."""
+    cached = alloc_cache.get(server_id)
+    if cached and time.time() - cached['fetched'] < ALLOC_CACHE_TTL:
+        return cached['alloc']
+
+    response = requests.get(
+        f'{PTERODACTYL_URL}/api/client/servers/{server_id}',
+        headers=headers,
+        timeout=10
+    )
+    alloc = None
+    if response.status_code == 200:
+        allocs = response.json().get('attributes', {}).get(
+            'relationships', {}).get('allocations', {}).get('data', [])
+        default = next(
+            (a for a in allocs if a.get('attributes', {}).get('is_default')),
+            allocs[0] if allocs else None
+        )
+        if default:
+            attrs = default['attributes']
+            alloc = (attrs.get('ip'), attrs.get('port'))
+
+    alloc_cache[server_id] = {'alloc': alloc, 'fetched': time.time()}
+    return alloc
+
+
+def fetch_server_players(server_id):
+    """Query a server's Minecraft status and normalize the player data."""
+    alloc = get_server_allocation(server_id)
+    if not alloc:
+        return {'status': 'no_allocation', 'online': 0, 'max': 0, 'players': []}
+
+    ip, port = alloc
+    host = GAME_HOST_OVERRIDE or (ip if ip not in ('0.0.0.0', '::', '') else '127.0.0.1')
+    status = query_minecraft_status(host, port)
+
+    players = status.get('players', {})
+    names = [p.get('name', '') for p in players.get('sample', []) if p.get('name')]
+    motd = status.get('description', '')
+    if isinstance(motd, dict):
+        motd = motd.get('text', '')
+
+    return {
+        'status': 'online',
+        'online': players.get('online', 0),
+        'max': players.get('max', 0),
+        'players': names,
+        'names_limited': players.get('online', 0) > len(names),
+        'version': status.get('version', {}).get('name', ''),
+        'motd': motd
+    }
+
+
 @app.route('/api/servers/<server_id>/players')
 def get_players(server_id):
-    """Get player list for server"""
+    """Get online player count/names via Minecraft Server List Ping"""
     if not check_auth():
         return jsonify({'error': 'Unauthorized'}), 401
-    
+
+    cached = player_cache.get(server_id)
+    if cached and time.time() - cached['fetched'] < PLAYER_CACHE_TTL:
+        return jsonify(cached['data'])
+
     try:
-        # Send 'list' command to get players (works for most game servers)
-        response = requests.post(
-            f'{PTERODACTYL_URL}/api/client/servers/{server_id}/command',
-            headers=headers,
-            json={'command': 'list'}
-        )
-        
-        # Note: Actual player data would need WebSocket console streaming
-        # This is a placeholder for the feature
-        return jsonify({
-            'players': [],
-            'max_players': 0,
-            'online': 0,
-            'note': 'Player tracking requires WebSocket console streaming'
-        })
+        data = fetch_server_players(server_id)
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        logger.debug(f"Player query failed for {server_id}: {e}")
+        data = {'status': 'offline', 'online': 0, 'max': 0, 'players': []}
+
+    player_cache[server_id] = {'data': data, 'fetched': time.time()}
+    return jsonify(data)
 
 @app.route('/api/system/stats')
 def get_system_stats():

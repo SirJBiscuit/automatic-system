@@ -1045,7 +1045,7 @@
                 </div>
 
                 <!-- Player List -->
-                <div class="bg-gray-900 rounded p-4 mb-4">
+                <div class="bg-gray-900 rounded p-4 mb-4" id="modal-players-section">
                     <h4 class="font-bold mb-3 flex items-center justify-between">
                         <span><i class="fas fa-users"></i> Players Online</span>
                         <span class="text-sm" id="player-count">0 / 0</span>
@@ -1254,6 +1254,7 @@
 
     <script>
         let currentServerId = null;
+        let playersInterval = null;
         const socket = io();
 
         // ============================================
@@ -1572,7 +1573,7 @@
                         
                         <!-- Server Details (Expandable) -->
                         <div id="details-${attrs.identifier}" class="hidden border-t border-gray-700 p-4 bg-gray-950">
-                            <div class="grid grid-cols-2 gap-3 mb-4">
+                            <div class="grid grid-cols-3 gap-3 mb-4">
                                 <div class="bg-gray-900 rounded p-3">
                                     <p class="text-gray-400 text-xs">CPU</p>
                                     <p class="text-lg font-bold" id="detail-cpu-${attrs.identifier}">--</p>
@@ -1580,6 +1581,10 @@
                                 <div class="bg-gray-900 rounded p-3">
                                     <p class="text-gray-400 text-xs">RAM</p>
                                     <p class="text-lg font-bold" id="detail-ram-${attrs.identifier}">--</p>
+                                </div>
+                                <div class="bg-gray-900 rounded p-3 player-stat-box">
+                                    <p class="text-gray-400 text-xs"><i class="fas fa-users"></i> PLAYERS</p>
+                                    <p class="text-lg font-bold" id="detail-players-${attrs.identifier}">--</p>
                                 </div>
                             </div>
                             
@@ -1653,17 +1658,99 @@
                     // Update detail stats in expandable section
                     const detailCpu = document.getElementById(`detail-cpu-${serverId}`);
                     const detailRam = document.getElementById(`detail-ram-${serverId}`);
-                    
+                    const detailPlayers = document.getElementById(`detail-players-${serverId}`);
+
                     if (detailCpu) {
                         detailCpu.textContent = (resources.cpu_absolute || 0).toFixed(1) + '%';
                     }
-                    
+
                     if (detailRam) {
                         detailRam.textContent = ((resources.memory_bytes || 0) / (1024 * 1024)).toFixed(0) + ' MB';
+                    }
+
+                    if (detailPlayers) {
+                        if (state === 'running' && playersFeatureEnabled()) {
+                            loadServerPlayers(serverId);
+                        } else {
+                            detailPlayers.textContent = state === 'running' ? '--' : 'Offline';
+                        }
                     }
                 }
             } catch (error) {
                 console.error('Error loading server status:', error);
+            }
+        }
+
+        function playersFeatureEnabled() {
+            return localStorage.getItem('feature-players') !== 'false';
+        }
+
+        async function loadServerPlayers(serverId) {
+            const el = document.getElementById(`detail-players-${serverId}`);
+            try {
+                const response = await fetch(`/api/servers/${serverId}/players`);
+                const data = await response.json();
+
+                if (el) {
+                    el.textContent = data.status === 'online'
+                        ? `${data.online} / ${data.max}`
+                        : '--';
+                    el.title = data.status === 'online' && data.players.length
+                        ? data.players.join(', ')
+                        : '';
+                }
+            } catch (error) {
+                console.error('Error loading players:', error);
+                if (el) el.textContent = '--';
+            }
+        }
+
+        function renderPlayerList(data) {
+            const listEl = document.getElementById('player-list');
+            const countEl = document.getElementById('player-count');
+            if (!listEl || !countEl) return;
+
+            if (data.status !== 'online') {
+                countEl.textContent = '0 / 0';
+                listEl.innerHTML = '<p class="text-gray-500 text-sm">Server offline or not reachable</p>';
+                return;
+            }
+
+            countEl.textContent = `${data.online} / ${data.max}`;
+
+            if (data.online === 0) {
+                listEl.innerHTML = '<p class="text-gray-500 text-sm">No players online</p>';
+                return;
+            }
+
+            let html = data.players.map(name => {
+                const safeName = String(name).replace(/[<>&"']/g, '');
+                return `
+                <div class="flex items-center space-x-2 bg-gray-800 rounded px-3 py-1.5">
+                    <img src="https://minotar.net/helm/${encodeURIComponent(safeName)}/24.png"
+                         alt="" class="w-6 h-6 rounded" loading="lazy"
+                         onerror="this.outerHTML='<i class=\\'fas fa-user text-gray-400\\'></i>'">
+                    <span class="text-sm">${safeName}</span>
+                </div>`;
+            }).join('');
+
+            if (data.names_limited || data.players.length === 0) {
+                const hidden = data.online - data.players.length;
+                html += `<p class="text-gray-500 text-xs mt-1">` +
+                    (hidden > 0 ? `+${hidden} more — ` : '') +
+                    `enable player list ping on the server to show all names</p>`;
+            }
+
+            listEl.innerHTML = html;
+        }
+
+        async function updateModalPlayers() {
+            if (!currentServerId || !playersFeatureEnabled()) return;
+            try {
+                const response = await fetch(`/api/servers/${currentServerId}/players`);
+                renderPlayerList(await response.json());
+            } catch (error) {
+                console.error('Error loading modal players:', error);
             }
         }
 
@@ -1692,7 +1779,12 @@
             
             // Load server details
             await updateModalStats();
-            
+
+            // Poll player list while the modal is open
+            updateModalPlayers();
+            if (playersInterval) clearInterval(playersInterval);
+            playersInterval = setInterval(updateModalPlayers, 15000);
+
             // Subscribe to console output via WebSocket
             socket.emit('subscribe_console', { server_id: serverId });
         }
@@ -1700,6 +1792,10 @@
         function closeModal() {
             document.getElementById('server-modal').classList.add('hidden');
             currentServerId = null;
+            if (playersInterval) {
+                clearInterval(playersInterval);
+                playersInterval = null;
+            }
         }
 
         async function updateModalStats() {
@@ -2356,6 +2452,15 @@
                     if (gpuSection) {
                         gpuSection.style.display = enabled ? 'block' : 'none';
                     }
+                    break;
+                case 'players':
+                    const playersSection = document.getElementById('modal-players-section');
+                    if (playersSection) {
+                        playersSection.style.display = enabled ? 'block' : 'none';
+                    }
+                    document.querySelectorAll('.player-stat-box').forEach(el => {
+                        el.style.display = enabled ? 'block' : 'none';
+                    });
                     break;
                 case 'groups':
                     const groupFilter = document.getElementById('group-filter');
