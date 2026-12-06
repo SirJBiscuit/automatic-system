@@ -60,7 +60,8 @@ echo -e "${GREEN}✓${NC} Cleared view cache"
 # Same-origin nginx proxy: /player-api/ -> web console's /api/public/
 # This avoids CORS, DNS and tunnel issues entirely.
 if [ "$API_URL" = "/player-api" ]; then
-    PANEL_NGINX=$(grep -rl "pterodactyl" /etc/nginx/sites-enabled/ /etc/nginx/conf.d/ 2>/dev/null | head -1)
+    # -R (not -r): sites-enabled entries are symlinks, -r won't follow them
+    PANEL_NGINX=$(grep -Rsl "pterodactyl" /etc/nginx/sites-enabled/ /etc/nginx/conf.d/ /etc/nginx/sites-available/ 2>/dev/null | head -1)
     if [ -n "$PANEL_NGINX" ]; then
         if ! grep -q "player-api" "$PANEL_NGINX"; then
             cp "$PANEL_NGINX" "$PANEL_NGINX.bak.$(date +%Y%m%d_%H%M%S)"
