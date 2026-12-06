@@ -19,7 +19,7 @@
         visible: true,
         position: 'br',     // tl | tr | bl | br
         size: 'normal',     // compact | normal
-        pollSec: 10,
+        pollSec: 5,
         autoExpand: false,
         heads: true,
         showLog: true,
@@ -542,6 +542,8 @@
             } else if (left.length && settings.notifySound) {
                 soundLeave();
             }
+            // quick follow-up poll to catch paired/rapid changes early
+            if (joined.length || left.length) setTimeout(poll, 1500);
         }
         lastNames = names;
     }
@@ -665,8 +667,8 @@
                 '<option value="normal">Normal</option><option value="compact">Compact</option></select>') +
             settingRow('Refresh interval', '<select id="pw-poll" style="background:#1f2937;color:#e5e7eb;' +
                 'border:1px solid rgba(255,255,255,0.15);border-radius:6px;padding:4px 8px;">' +
-                '<option value="5">5s</option><option value="10">10s</option><option value="15">15s</option>' +
-                '<option value="30">30s</option><option value="60">60s</option></select>') +
+                '<option value="3">3s</option><option value="5">5s</option><option value="10">10s</option>' +
+                '<option value="15">15s</option><option value="30">30s</option><option value="60">60s</option></select>') +
             settingRow('Auto-expand player list', toggleHtml('pw-autoexpand')) +
             settingRow('Show skin heads', toggleHtml('pw-heads')) +
             settingRow('Show activity log', toggleHtml('pw-showlog')) +

@@ -49,7 +49,7 @@ player_cache = {}   # server_id -> {'data': {...}, 'fetched': float}
 alloc_cache = {}    # server_id -> {'alloc': (ip, port), 'fetched': float}
 
 # Player activity tracking (join/leave log, play duration, last seen)
-TRACK_POLL_SEC = 30          # background SLP sweep interval
+TRACK_POLL_SEC = int(os.environ.get('TRACK_POLL_SEC', '5'))  # background SLP sweep interval
 TRACK_LOG_MAX = 200          # max log events kept per server
 TRACK_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'player_log.json')
 SERVER_LIST_TTL = 60         # seconds between /api/client refreshes
