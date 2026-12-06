@@ -1,11 +1,12 @@
-// Pterodactyl Panel - Widget Manager + Online Players Widget
+// Pterodactyl Panel - Widget Manager + Online Players Widget (v2)
 // Injected into wrapper.blade.php by install-players-widget.sh
 // Lives outside the React root so SPA re-renders never destroy it.
 //
-// Features: live player pill (n/max), expandable roster with play time +
-// skin heads, join/leave activity log, last-seen tracking, quick actions
-// (broadcast say / msg / kick / ban via the panel's own client API),
-// and a Widget Settings modal. Settings persist in localStorage.
+// Features: live player pill (n/max), expandable roster with play time,
+// join/leave activity log with sounds, command list (server + per-player)
+// run through the panel's own client API, confirm dialog for destructive
+// commands, resizable, and a Widget Settings modal. Settings persist in
+// localStorage.
 /* eslint-env browser */
 (function () {
     'use strict';
@@ -18,10 +19,12 @@
         visible: true,
         position: 'br',     // tl | tr | bl | br
         size: 'normal',     // compact | normal
-        pollSec: 15,
+        pollSec: 10,
         autoExpand: false,
         heads: true,
-        showLog: true
+        showLog: true,
+        notifySound: false,
+        width: 230
     };
 
     var POSITIONS = {
@@ -31,17 +34,55 @@
         br: { top: 'auto', right: '16px', bottom: '16px', left: 'auto' }
     };
 
+    // Server commands shown in the Quick command dropdown.
+    // {text} is filled from the input bar.
+    var SERVER_CMDS = [
+        { label: 'Broadcast message (say)', cmd: 'say {text}', needs: 'text' },
+        { label: 'List players', cmd: 'list' },
+        { label: 'Save world', cmd: 'save-all' },
+        { label: 'Set time: day', cmd: 'time set day' },
+        { label: 'Set time: night', cmd: 'time set night' },
+        { label: 'Clear weather', cmd: 'weather clear' },
+        { label: 'Difficulty: peaceful', cmd: 'difficulty peaceful' },
+        { label: 'Difficulty: normal', cmd: 'difficulty normal' },
+        { label: 'Difficulty: hard', cmd: 'difficulty hard' },
+        { label: 'Reload whitelist', cmd: 'whitelist reload' }
+    ];
+
+    // Player commands in the per-player "cmds" menu. {player} = row player,
+    // {text} / {target} come from the input bar. confirm:true shows a dialog.
+    var PLAYER_CMDS = [
+        { label: 'Message', cmd: 'msg {player} {text}', needs: 'text' },
+        { label: 'Copy name', action: 'copy' },
+        { label: 'Gamemode: creative', cmd: 'gamemode creative {player}' },
+        { label: 'Gamemode: survival', cmd: 'gamemode survival {player}' },
+        { label: 'Gamemode: adventure', cmd: 'gamemode adventure {player}' },
+        { label: 'Gamemode: spectator', cmd: 'gamemode spectator {player}' },
+        { label: 'Teleport to player', cmd: 'tp {target} {player}', needs: 'target' },
+        { label: 'Give op', cmd: 'op {player}', confirm: true },
+        { label: 'Remove op', cmd: 'deop {player}', confirm: true },
+        { label: 'Kick', cmd: 'kick {player}', confirm: true },
+        { label: 'Ban', cmd: 'ban {player}', confirm: true },
+        { label: 'Kill', cmd: 'kill {player}', confirm: true },
+        { label: 'Clear inventory', cmd: 'clear {player}', confirm: true }
+    ];
+
     var settings = loadSettings();
     var serverId = null;
     var pollTimer = null;
     var pill = null;
     var expanded = false;
     var lastData = null;
+    var lastNames = [];
     var gearBtn = null;
     var modal = null;
-    var msgTarget = null;   // player name when in "message player" mode
-    var confirmBtn = null;  // armed kick/ban button state
-    var sendFlash = false;
+    var openMenu = null;        // player name whose cmd menu is open
+    var inputMode = null;       // {label, cmd, needs} when a command needs args
+    var confirmState = null;    // {cmd, label} awaiting confirmation
+    var sendFlash = null;       // 'ok' | 'fail' | null
+    var cmdHistory = [];
+    var histIdx = -1;
+    var audioCtx = null;
 
     // ---------- settings ----------
 
@@ -93,6 +134,10 @@
         return fmtDur(Math.max(0, Date.now() / 1000 - ts)) + ' ago';
     }
 
+    function fmtClock(ts) {
+        return new Date(ts * 1000).toLocaleTimeString();
+    }
+
     var GEAR_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">' +
         '<path d="M19.14 12.94c.04-.3.06-.61.06-.94s-.02-.64-.07-.94l2.03-1.58a.5.5 0 0 0 .12-.64' +
         'l-1.92-3.32a.5.5 0 0 0-.61-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.5.5 0 0 0-.5-.42' +
@@ -102,6 +147,27 @@
         'c.03.26.25.42.5.42h3.84c.25 0 .47-.16.5-.42l.36-2.54c.59-.24 1.13-.57 1.62-.94l2.39.96' +
         'c.24.11.48 0 .61-.22l1.92-3.32c.14-.24.1-.45-.12-.64l-2.03-1.58zM12 15.6a3.6 3.6 0 1 1 0-7.2 ' +
         '3.6 3.6 0 0 1 0 7.2z"/></svg>';
+
+    // ---------- sounds ----------
+
+    function tone(freq, dur, delay) {
+        try {
+            if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            var osc = audioCtx.createOscillator();
+            var gain = audioCtx.createGain();
+            osc.type = 'sine';
+            osc.frequency.value = freq;
+            var t = audioCtx.currentTime + (delay || 0);
+            gain.gain.setValueAtTime(0.12, t);
+            gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+            osc.connect(gain).connect(audioCtx.destination);
+            osc.start(t);
+            osc.stop(t + dur);
+        } catch { /* audio unavailable */ }
+    }
+
+    function soundJoin() { tone(660, 0.15); tone(880, 0.2, 0.12); }
+    function soundLeave() { tone(440, 0.15); tone(330, 0.2, 0.12); }
 
     // ---------- console commands via the panel's own client API ----------
 
@@ -123,6 +189,42 @@
         });
     }
 
+    function runCommand(entry, argText) {
+        // Build the final command from template + args
+        var cmd = entry.cmd;
+        if (entry.needs === 'text' || entry.needs === 'target') {
+            if (!argText) {
+                // switch the input bar into "provide arg" mode
+                inputMode = { label: entry.label, cmd: entry.cmd, needs: entry.needs };
+                renderPill();
+                var inp = pill && pill.querySelector('#pw-msg-input');
+                if (inp) inp.focus();
+                return;
+            }
+            cmd = cmd.replace('{text}', argText).replace('{target}', argText);
+        }
+        if (entry.player) cmd = cmd.replace('{player}', entry.player);
+
+        if (entry.confirm) {
+            confirmState = { cmd: cmd, label: entry.label + (entry.player ? ' ' + entry.player : '') };
+            renderPill();
+            return;
+        }
+        execCmd(cmd);
+    }
+
+    function execCmd(cmd) {
+        cmdHistory.push(cmd);
+        if (cmdHistory.length > 20) cmdHistory.shift();
+        histIdx = -1;
+        sendCommand(cmd, function (ok) {
+            sendFlash = ok ? 'ok' : 'fail';
+            renderPill();
+            setTimeout(function () { sendFlash = null; renderPill(); }, 1500);
+            if (ok) poll();
+        });
+    }
+
     // ---------- players pill ----------
 
     function applyPillStyle() {
@@ -132,8 +234,8 @@
             'position:fixed', 'z-index:9999',
             'top:' + p.top, 'right:' + p.right, 'bottom:' + p.bottom, 'left:' + p.left,
             'font-size:' + (compact ? '12px' : '13px'),
-            'min-width:' + (compact ? '110px' : '150px'),
-            'max-width:' + (isMobile() ? '72vw' : '280px'),
+            'width:' + (isMobile() ? 'min(72vw, ' + settings.width + 'px)' : settings.width + 'px'),
+            'min-width:' + (compact ? '120px' : '180px'), 'max-width:92vw',
             'color:#e5e7eb', 'background:rgba(17,24,39,0.95)',
             'border:1px solid rgba(255,255,255,0.1)', 'border-radius:10px',
             'box-shadow:0 4px 12px rgba(0,0,0,0.4)', 'overflow:hidden',
@@ -147,28 +249,47 @@
         pill = document.createElement('div');
         pill.id = 'players-widget';
         pill.addEventListener('click', function (e) {
-            // Interactive elements (buttons/inputs/labels) handle themselves
-            if (e.target.closest('button, input, label, .pw-no-toggle')) return;
+            if (e.target.closest('button, input, select, label, .pw-no-toggle')) return;
             expanded = !expanded;
+            if (expanded) poll();
             renderPill();
         });
         document.body.appendChild(pill);
+        initResize();
         return pill;
     }
 
-    function actBtn(action, name, label, color) {
-        var armed = confirmBtn && confirmBtn.action === action && confirmBtn.name === name;
-        return '<button type="button" class="pw-no-toggle" data-act="' + action + '" data-name="' +
-            esc(name) + '" style="font-size:9px;font-weight:700;letter-spacing:0.3px;padding:2px 6px;' +
-            'border-radius:5px;border:1px solid rgba(255,255,255,0.15);cursor:pointer;' +
-            'background:' + (armed ? '#dc2626' : 'rgba(255,255,255,0.06)') + ';color:' +
-            (armed ? '#fff' : color) + ';">' + (armed ? 'SURE?' : label.toUpperCase()) + '</button>';
+    function initResize() {
+        // Drag handle injected in renderPill's header
+        pill.addEventListener('pointerdown', function (e) {
+            if (!e.target.closest('.pw-resize')) return;
+            e.preventDefault();
+            e.stopPropagation();
+            var startX = e.clientX;
+            var startW = pill.offsetWidth;
+            var rightSide = settings.position === 'br' || settings.position === 'tr';
+            function move(ev) {
+                var dx = ev.clientX - startX;
+                settings.width = Math.max(180, Math.min(460, rightSide ? startW - dx : startW + dx));
+                pill.style.width = settings.width + 'px';
+                positionGear();
+            }
+            function up() {
+                document.removeEventListener('pointermove', move);
+                document.removeEventListener('pointerup', up);
+                saveSettings();
+            }
+            document.addEventListener('pointermove', move);
+            document.addEventListener('pointerup', up);
+        });
     }
 
     function playerRow(detail) {
         var safe = esc(detail.name);
         var time = detail.seconds != null ? fmtDur(detail.seconds) : '';
-        return '<div style="display:flex;align-items:center;gap:8px;padding:4px 12px;" class="pw-no-toggle">' +
+        var menuOpen = openMenu === detail.name;
+
+        var html = '<div style="display:flex;align-items:center;gap:7px;padding:4px 10px;" class="pw-no-toggle">' +
             (settings.heads
                 ? '<img src="https://minotar.net/helm/' + encodeURIComponent(safe) + '/20.png" ' +
                   'width="20" height="20" alt="" style="border-radius:4px;flex-shrink:0;" ' +
@@ -176,23 +297,40 @@
                 : '') +
             '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + safe + '</span>' +
             '<span style="margin-left:auto;color:#9ca3af;font-size:11px;flex-shrink:0;">' + time + '</span>' +
-            '<span style="display:flex;gap:3px;flex-shrink:0;">' +
-            actBtn('msg', detail.name, 'msg', '#93c5fd') +
-            actBtn('kick', detail.name, 'kick', '#fca5a5') +
-            actBtn('ban', detail.name, 'ban', '#f87171') +
-            '</span></div>';
+            '<button type="button" data-act="menu" data-name="' + safe + '" title="Commands" style="' +
+            'flex-shrink:0;font-size:9px;font-weight:700;padding:2px 6px;border-radius:5px;' +
+            'border:1px solid rgba(255,255,255,0.15);cursor:pointer;color:#93c5fd;' +
+            'background:' + (menuOpen ? '#1d4ed8' : 'rgba(255,255,255,0.06)') + ';">CMDS</button></div>';
+
+        if (menuOpen) {
+            html += '<div style="margin:0 10px 4px 10px;background:#0b1220;border:1px solid ' +
+                'rgba(255,255,255,0.1);border-radius:6px;overflow:hidden;">';
+            for (var i = 0; i < PLAYER_CMDS.length; i++) {
+                var c = PLAYER_CMDS[i];
+                html += '<button type="button" data-act="pcmd" data-idx="' + i + '" data-name="' + safe +
+                    '" style="display:block;width:100%;text-align:left;padding:5px 9px;font-size:11px;' +
+                    'background:none;border:none;border-bottom:1px solid rgba(255,255,255,0.05);' +
+                    'color:' + (c.confirm ? '#fca5a5' : '#d1d5db') + ';cursor:pointer;">' +
+                    esc(c.label) + '</button>';
+            }
+            html += '</div>';
+        }
+        return html;
     }
 
     function logRow(ev) {
         var join = ev.event === 'join';
-        var label = join ? 'joined' : 'left';
+        var badge = join
+            ? '<span style="background:rgba(34,197,94,0.15);color:#22c55e;border:1px solid rgba(34,197,94,0.3);' +
+              'border-radius:4px;padding:0 5px;font-size:9px;font-weight:700;">JOIN</span>'
+            : '<span style="background:rgba(239,68,68,0.15);color:#ef4444;border:1px solid rgba(239,68,68,0.3);' +
+              'border-radius:4px;padding:0 5px;font-size:9px;font-weight:700;">LEFT</span>';
         var extra = (!join && ev.session_seconds) ? ' (played ' + fmtDur(ev.session_seconds) + ')' : '';
-        return '<div style="display:flex;align-items:center;gap:6px;padding:2px 12px;font-size:11px;color:#9ca3af;">' +
-            '<span style="color:' + (join ? '#22c55e' : '#ef4444') + ';font-weight:700;width:10px;">' +
-            (join ? '+' : '\u2212') + '</span>' +
+        return '<div style="display:flex;align-items:center;gap:6px;padding:3px 10px;font-size:11px;' +
+            'color:#9ca3af;" title="' + fmtClock(ev.ts) + '">' + badge +
             '<span style="color:#d1d5db;">' + esc(ev.name) + '</span>' +
-            '<span>' + label + extra + '</span>' +
-            '<span style="margin-left:auto;">' + fmtAgo(ev.ts) + '</span></div>';
+            '<span>' + extra + '</span>' +
+            '<span style="margin-left:auto;color:#6b7280;">' + fmtAgo(ev.ts) + '</span></div>';
     }
 
     function renderPill() {
@@ -205,69 +343,103 @@
         var pad = (settings.size === 'compact' || isMobile()) ? '6px 10px' : '9px 12px';
 
         var html = '<div style="display:flex;align-items:center;gap:8px;padding:' + pad + ';">' +
+            '<span class="pw-resize" title="Drag to resize" style="cursor:ew-resize;color:#4b5563;' +
+            'font-size:10px;flex-shrink:0;margin-right:-4px;">\u2922</span>' +
             '<span style="width:8px;height:8px;border-radius:50%;flex-shrink:0;background:' +
             (online ? '#22c55e;box-shadow:0 0 6px #22c55e;' : '#6b7280;') + '"></span>' +
             '<span style="font-weight:600;letter-spacing:0.5px;">PLAYERS</span>' +
+            '<button type="button" data-act="refresh" title="Refresh" style="background:none;border:none;' +
+            'color:#9ca3af;cursor:pointer;font-size:13px;padding:0;line-height:1;">\u21BB</button>' +
             '<span style="margin-left:auto;font-weight:700;">' +
             (online ? d.online + ' / ' + d.max : '--') + '</span>' +
             '<span style="color:#9ca3af;font-size:10px;">' + (expanded ? '\u25B2' : '\u25BC') + '</span></div>';
 
-        if (expanded && online) {
-            html += '<div style="border-top:1px solid rgba(255,255,255,0.08);max-height:' +
-                (isMobile() ? '140px' : '180px') + ';overflow-y:auto;padding:6px 0;" class="pw-no-toggle">';
-
-            var details = d.player_details || [];
-            if (details.length) {
-                for (var i = 0; i < details.length; i++) {
-                    html += playerRow(details[i]);
-                }
-                if (d.names_limited) {
-                    html += '<div style="padding:4px 12px;color:#9ca3af;font-size:11px;">+ more (names hidden by server)</div>';
-                }
-            } else {
-                html += '<div style="padding:6px 12px;color:#9ca3af;">' +
-                    (d.online > 0 ? d.online + ' online (names hidden by server)' : 'No players online') +
-                    '</div>';
+        if (expanded) {
+            if (online && d.motd) {
+                html += '<div style="padding:2px 12px 5px;color:#6b7280;font-size:10px;' +
+                    'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' +
+                    esc(d.motd) + '">' + esc(d.motd) +
+                    (d.version ? ' \u00B7 ' + esc(d.version) : '') + '</div>';
             }
-            html += '</div>';
 
-            // Recent join/leave activity
+            // Confirm dialog for destructive commands
+            if (confirmState) {
+                html += '<div class="pw-no-toggle" style="margin:0 10px 6px;padding:8px 10px;' +
+                    'background:rgba(220,38,38,0.12);border:1px solid rgba(239,68,68,0.4);' +
+                    'border-radius:8px;font-size:11px;">' +
+                    '<div style="margin-bottom:6px;color:#fca5a5;">Run <b>' + esc(confirmState.cmd) +
+                    '</b>' + (confirmState.label ? ' (' + esc(confirmState.label) + ')' : '') + '?</div>' +
+                    '<div style="display:flex;gap:6px;">' +
+                    '<button type="button" data-act="confirm-no" style="flex:1;padding:4px;border-radius:5px;' +
+                    'border:1px solid rgba(255,255,255,0.2);background:rgba(255,255,255,0.06);color:#d1d5db;' +
+                    'cursor:pointer;font-size:11px;">Cancel</button>' +
+                    '<button type="button" data-act="confirm-yes" style="flex:1;padding:4px;border-radius:5px;' +
+                    'border:none;background:#dc2626;color:#fff;cursor:pointer;font-size:11px;' +
+                    'font-weight:700;">Confirm</button></div></div>';
+            }
+
+            if (online) {
+                html += '<div style="border-top:1px solid rgba(255,255,255,0.08);max-height:' +
+                    (isMobile() ? '150px' : '200px') + ';overflow-y:auto;padding:6px 0;" class="pw-no-toggle">';
+                var details = d.player_details || [];
+                if (details.length) {
+                    for (var i = 0; i < details.length; i++) html += playerRow(details[i]);
+                    if (d.names_limited) {
+                        html += '<div style="padding:4px 12px;color:#9ca3af;font-size:11px;">+ more (names hidden by server)</div>';
+                    }
+                } else {
+                    html += '<div style="padding:6px 12px;color:#9ca3af;">' +
+                        (d.online > 0 ? d.online + ' online (names hidden by server)' : 'No players online') +
+                        '</div>';
+                }
+                html += '</div>';
+            } else {
+                html += '<div class="pw-no-toggle" style="padding:8px 12px;color:#9ca3af;font-size:11px;' +
+                    'border-top:1px solid rgba(255,255,255,0.08);">Server offline or not reachable</div>';
+            }
+
             if (settings.showLog && d.log && d.log.length) {
                 html += '<div class="pw-no-toggle" style="border-top:1px solid rgba(255,255,255,0.08);' +
-                    'padding:6px 0 4px;"><div style="padding:0 12px 3px;font-size:10px;font-weight:700;' +
+                    'padding:6px 0 4px;"><div style="padding:0 10px 3px;font-size:10px;font-weight:700;' +
                     'letter-spacing:1px;color:#6b7280;">RECENT</div>' +
-                    '<div style="max-height:' + (isMobile() ? '80px' : '110px') + ';overflow-y:auto;">';
+                    '<div style="max-height:' + (isMobile() ? '90px' : '120px') + ';overflow-y:auto;">';
                 var log = d.log.slice().reverse();
-                for (var j = 0; j < log.length; j++) {
-                    html += logRow(log[j]);
-                }
+                for (var j = 0; j < log.length; j++) html += logRow(log[j]);
                 html += '</div></div>';
             }
 
-            // Quick message bar
-            html += '<div class="pw-no-toggle" style="display:flex;align-items:center;gap:5px;' +
-                'border-top:1px solid rgba(255,255,255,0.08);padding:7px 10px;">' +
-                (msgTarget
-                    ? '<span style="font-size:10px;color:#93c5fd;flex-shrink:0;">to ' + esc(msgTarget) +
-                      ' <button type="button" data-act="cleartarget" style="background:none;border:none;' +
-                      'color:#9ca3af;cursor:pointer;font-size:11px;padding:0;">&times;</button></span>'
+            // Command bar: quick-command dropdown + input
+            var modeLabel = inputMode ? inputMode.label + (inputMode.needs === 'target' ? ': target player' : '') : null;
+            html += '<div class="pw-no-toggle" style="border-top:1px solid rgba(255,255,255,0.08);padding:7px 10px;">' +
+                '<select id="pw-quickcmd" style="width:100%;margin-bottom:6px;background:#1f2937;color:#e5e7eb;' +
+                'border:1px solid rgba(255,255,255,0.15);border-radius:6px;padding:4px 6px;font-size:11px;">' +
+                '<option value="">Quick command\u2026</option>' +
+                SERVER_CMDS.map(function (c, i) {
+                    return '<option value="' + i + '">' + esc(c.label) + '</option>';
+                }).join('') + '</select>' +
+                (modeLabel
+                    ? '<div style="display:flex;align-items:center;gap:5px;margin-bottom:4px;">' +
+                      '<span style="font-size:10px;color:#93c5fd;">' + esc(modeLabel) + '</span>' +
+                      '<button type="button" data-act="clearmode" style="margin-left:auto;background:none;' +
+                      'border:none;color:#9ca3af;cursor:pointer;font-size:11px;padding:0;">&times;</button></div>'
                     : '') +
+                '<div style="display:flex;gap:5px;">' +
                 '<input id="pw-msg-input" type="text" placeholder="' +
-                (msgTarget ? 'Message ' + esc(msgTarget) + '...' : 'Broadcast to server...') +
+                (inputMode ? (inputMode.needs === 'target' ? 'Player to teleport...' : 'Message text...') : 'Message or command...') +
                 '" style="flex:1;min-width:0;background:#1f2937;border:1px solid rgba(255,255,255,0.15);' +
                 'border-radius:6px;padding:4px 8px;color:#e5e7eb;font-size:11px;">' +
                 '<button type="button" data-act="sendmsg" style="flex-shrink:0;font-size:10px;font-weight:700;' +
                 'padding:4px 8px;border-radius:6px;border:none;cursor:pointer;color:#fff;' +
-                'background:' + (sendFlash ? '#16a34a' : '#2563eb') + ';">' +
-                (sendFlash ? 'SENT' : 'SEND') + '</button></div>';
+                'background:' + (sendFlash === 'ok' ? '#16a34a' : sendFlash === 'fail' ? '#dc2626' : '#2563eb') + ';">' +
+                (sendFlash === 'ok' ? 'SENT' : sendFlash === 'fail' ? 'FAIL' : 'SEND') + '</button></div></div>';
         }
 
         w.innerHTML = html;
         bindActions(w);
-        positionGear(); // pill width may have changed - keep gear clear of it
+        positionGear();
     }
 
-    // ---------- quick actions ----------
+    // ---------- actions ----------
 
     function bindActions(w) {
         w.querySelectorAll('[data-act]').forEach(function (btn) {
@@ -276,43 +448,58 @@
                 var act = this.getAttribute('data-act');
                 var name = this.getAttribute('data-name');
 
-                if (act === 'sendmsg') {
+                if (act === 'refresh') {
+                    poll();
+                } else if (act === 'menu') {
+                    openMenu = openMenu === name ? null : name;
+                    renderPill();
+                } else if (act === 'pcmd') {
+                    var c = PLAYER_CMDS[parseInt(this.getAttribute('data-idx'), 10)];
+                    openMenu = null;
+                    if (c.action === 'copy') {
+                        navigator.clipboard && navigator.clipboard.writeText(name);
+                        renderPill();
+                    } else {
+                        runCommand({ label: c.label, cmd: c.cmd, needs: c.needs, confirm: c.confirm, player: name });
+                    }
+                } else if (act === 'confirm-yes') {
+                    var cmd = confirmState && confirmState.cmd;
+                    confirmState = null;
+                    if (cmd) execCmd(cmd);
+                    renderPill();
+                } else if (act === 'confirm-no') {
+                    confirmState = null;
+                    renderPill();
+                } else if (act === 'clearmode') {
+                    inputMode = null;
+                    renderPill();
+                } else if (act === 'sendmsg') {
                     var input = w.querySelector('#pw-msg-input');
                     var text = input && input.value.trim();
                     if (!text) return;
-                    var cmd = msgTarget ? 'msg ' + msgTarget + ' ' + text : 'say ' + text;
-                    sendCommand(cmd, function (ok) {
-                        sendFlash = ok;
-                        renderPill();
-                        setTimeout(function () { sendFlash = false; renderPill(); }, 1500);
-                    });
-                    if (input) input.value = '';
-                } else if (act === 'cleartarget') {
-                    msgTarget = null;
-                    renderPill();
-                } else if (act === 'msg') {
-                    msgTarget = name;
-                    renderPill();
-                    var inp = w.querySelector('#pw-msg-input');
-                    if (inp) inp.focus();
-                } else if (act === 'kick' || act === 'ban') {
-                    // two-step confirm: first click arms, second executes
-                    if (confirmBtn && confirmBtn.action === act && confirmBtn.name === name) {
-                        sendCommand(act + ' ' + name, function () { poll(); });
-                        confirmBtn = null;
+                    if (inputMode) {
+                        var mode = inputMode;
+                        inputMode = null;
+                        runCommand({ label: mode.label, cmd: mode.cmd, needs: mode.needs }, text);
+                    } else if (text.charAt(0) === '/') {
+                        execCmd(text.substring(1));
                     } else {
-                        confirmBtn = { action: act, name: name };
-                        setTimeout(function () {
-                            if (confirmBtn && confirmBtn.action === act && confirmBtn.name === name) {
-                                confirmBtn = null;
-                                renderPill();
-                            }
-                        }, 3000);
+                        execCmd('say ' + text);
                     }
-                    renderPill();
+                    if (input) input.value = '';
                 }
             });
         });
+
+        var sel = w.querySelector('#pw-quickcmd');
+        if (sel) {
+            sel.addEventListener('change', function () {
+                if (this.value === '') return;
+                var c = SERVER_CMDS[parseInt(this.value, 10)];
+                this.value = '';
+                runCommand({ label: c.label, cmd: c.cmd, needs: c.needs });
+            });
+        }
 
         var input = w.querySelector('#pw-msg-input');
         if (input) {
@@ -321,6 +508,17 @@
                 if (e.key === 'Enter') {
                     var btn = w.querySelector('[data-act="sendmsg"]');
                     if (btn) btn.click();
+                } else if (e.key === 'ArrowUp' && cmdHistory.length) {
+                    e.preventDefault();
+                    histIdx = histIdx < 0 ? cmdHistory.length - 1 : Math.max(0, histIdx - 1);
+                    this.value = '/' + cmdHistory[histIdx];
+                } else if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    if (histIdx >= 0) {
+                        histIdx++;
+                        this.value = histIdx < cmdHistory.length ? '/' + cmdHistory[histIdx] : '';
+                        if (histIdx >= cmdHistory.length) histIdx = -1;
+                    }
                 }
             });
         }
@@ -328,11 +526,30 @@
 
     // ---------- polling ----------
 
+    function checkJoins(d) {
+        if (!d || d.status !== 'online' || !d.players) { lastNames = []; return; }
+        var names = d.players;
+        var joined = names.filter(function (n) { return lastNames.indexOf(n) === -1; });
+        var left = lastNames.filter(function (n) { return names.indexOf(n) === -1; });
+        if (lastNames.length || document.hasFocus()) {
+            if (joined.length) {
+                if (settings.notifySound) soundJoin();
+                if (pill) {
+                    pill.style.boxShadow = '0 0 14px rgba(34,197,94,0.7)';
+                    setTimeout(function () { if (pill) pill.style.boxShadow = '0 4px 12px rgba(0,0,0,0.4)'; }, 1200);
+                }
+            } else if (left.length && settings.notifySound) {
+                soundLeave();
+            }
+        }
+        lastNames = names;
+    }
+
     function poll() {
         if (!serverId) return;
         fetch(API_BASE + '/players/' + serverId)
             .then(function (r) { return r.ok ? r.json() : null; })
-            .then(function (d) { if (d) { lastData = d; renderPill(); } })
+            .then(function (d) { if (d) { lastData = d; checkJoins(d); renderPill(); } })
             .catch(function () { /* keep last known state */ });
     }
 
@@ -345,15 +562,16 @@
         if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
         if (pill) { pill.remove(); pill = null; }
         lastData = null;
-        msgTarget = null;
-        confirmBtn = null;
+        lastNames = [];
+        openMenu = null;
+        inputMode = null;
+        confirmState = null;
     }
 
     // ---------- settings gear + modal ----------
 
     function positionGear() {
         if (!gearBtn) return;
-        // When the pill shares the bottom-right corner, park the gear to its left
         if (settings.position === 'br' && settings.visible && pill && pill.isConnected) {
             var rect = pill.getBoundingClientRect();
             gearBtn.style.right = (window.innerWidth - rect.left + 8) + 'px';
@@ -451,6 +669,7 @@
             settingRow('Auto-expand player list', toggleHtml('pw-autoexpand')) +
             settingRow('Show skin heads', toggleHtml('pw-heads')) +
             settingRow('Show activity log', toggleHtml('pw-showlog')) +
+            settingRow('Join/leave sounds', toggleHtml('pw-sound')) +
 
             '<div style="padding-top:12px;color:#6b7280;font-size:11px;">Settings save instantly and are ' +
             'stored in this browser.</div>' +
@@ -488,6 +707,11 @@
             settings.showLog = this.checked;
             applySettings();
         });
+        modal.querySelector('#pw-sound').addEventListener('change', function () {
+            settings.notifySound = this.checked;
+            applySettings();
+            if (this.checked) soundJoin(); // preview the sound
+        });
         modal.querySelectorAll('.pw-pos-btn').forEach(function (btn) {
             btn.addEventListener('click', function () {
                 settings.position = this.getAttribute('data-pos');
@@ -504,6 +728,7 @@
         modal.querySelector('#pw-autoexpand').checked = settings.autoExpand;
         modal.querySelector('#pw-heads').checked = settings.heads;
         modal.querySelector('#pw-showlog').checked = settings.showLog;
+        modal.querySelector('#pw-sound').checked = settings.notifySound;
         modal.querySelectorAll('.pw-pos-btn').forEach(function (btn) {
             var active = btn.getAttribute('data-pos') === settings.position;
             btn.style.background = active ? '#2563eb' : 'rgba(255,255,255,0.05)';
