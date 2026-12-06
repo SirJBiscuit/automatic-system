@@ -24,7 +24,7 @@
         heads: true,
         showLog: true,
         notifySound: false,
-        width: 230
+        width: 260
     };
 
     var POSITIONS = {
@@ -321,16 +321,17 @@
     function logRow(ev) {
         var join = ev.event === 'join';
         var badge = join
-            ? '<span style="background:rgba(34,197,94,0.15);color:#22c55e;border:1px solid rgba(34,197,94,0.3);' +
-              'border-radius:4px;padding:0 5px;font-size:9px;font-weight:700;">JOIN</span>'
-            : '<span style="background:rgba(239,68,68,0.15);color:#ef4444;border:1px solid rgba(239,68,68,0.3);' +
-              'border-radius:4px;padding:0 5px;font-size:9px;font-weight:700;">LEFT</span>';
-        var extra = (!join && ev.session_seconds) ? ' (played ' + fmtDur(ev.session_seconds) + ')' : '';
-        return '<div style="display:flex;align-items:center;gap:6px;padding:3px 10px;font-size:11px;' +
-            'color:#9ca3af;" title="' + fmtClock(ev.ts) + '">' + badge +
-            '<span style="color:#d1d5db;">' + esc(ev.name) + '</span>' +
-            '<span>' + extra + '</span>' +
-            '<span style="margin-left:auto;color:#6b7280;">' + fmtAgo(ev.ts) + '</span></div>';
+            ? '<span style="display:inline-block;min-width:26px;text-align:center;background:rgba(34,197,94,0.15);' +
+              'color:#22c55e;border-radius:3px;padding:0 3px;font-size:8px;font-weight:700;letter-spacing:0.5px;">JOIN</span>'
+            : '<span style="display:inline-block;min-width:26px;text-align:center;background:rgba(239,68,68,0.15);' +
+              'color:#ef4444;border-radius:3px;padding:0 3px;font-size:8px;font-weight:700;letter-spacing:0.5px;">LEFT</span>';
+        var extra = (!join && ev.session_seconds) ? ' \u00B7 ' + fmtDur(ev.session_seconds) : '';
+        return '<div style="display:flex;align-items:baseline;gap:6px;padding:2px 10px;font-size:10px;' +
+            'color:#9ca3af;line-height:1.5;" title="' + fmtClock(ev.ts) + '">' + badge +
+            '<span style="color:#e5e7eb;font-weight:500;overflow:hidden;text-overflow:ellipsis;' +
+            'white-space:nowrap;">' + esc(ev.name) + '</span>' +
+            '<span style="color:#6b7280;flex-shrink:0;">' + extra + '</span>' +
+            '<span style="margin-left:auto;color:#6b7280;flex-shrink:0;">' + fmtAgo(ev.ts) + '</span></div>';
     }
 
     function renderPill() {
