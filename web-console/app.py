@@ -48,6 +48,17 @@ ALLOC_CACHE_TTL = 60    # seconds between allocation lookups per server
 player_cache = {}   # server_id -> {'data': {...}, 'fetched': float}
 alloc_cache = {}    # server_id -> {'alloc': (ip, port), 'fetched': float}
 
+# Player activity tracking (join/leave log, play duration, last seen)
+TRACK_POLL_SEC = 30          # background SLP sweep interval
+TRACK_LOG_MAX = 200          # max log events kept per server
+TRACK_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'player_log.json')
+SERVER_LIST_TTL = 60         # seconds between /api/client refreshes
+
+tracker_lock = threading.Lock()
+player_tracker = {}   # server_id -> {'online': {name: joined_ts}, 'last_seen': {name: ts}, 'log': [...]}
+known_servers = {'fetched': 0, 'ids': []}
+mc_servers_seen = set()  # only keep polling servers that answered SLP at least once
+
 # API Headers
 headers = {
     'Authorization': f'Bearer {PTERODACTYL_API_KEY}',
@@ -241,42 +252,59 @@ def query_minecraft_status(host, port, timeout=3):
         return json_lib.loads(f.read(_read_varint(f)))
 
 
-def get_server_allocation(server_id):
-    """Get the server's default allocation (ip, port) from Pterodactyl, cached."""
+def get_server_allocations(server_id):
+    """Get all of a server's allocations [(ip, port)...] from Pterodactyl, cached."""
     cached = alloc_cache.get(server_id)
     if cached and time.time() - cached['fetched'] < ALLOC_CACHE_TTL:
-        return cached['alloc']
+        return cached['allocs']
 
-    response = requests.get(
-        f'{PTERODACTYL_URL}/api/client/servers/{server_id}',
-        headers=headers,
-        timeout=10
-    )
-    alloc = None
-    if response.status_code == 200:
-        allocs = response.json().get('attributes', {}).get(
-            'relationships', {}).get('allocations', {}).get('data', [])
-        default = next(
-            (a for a in allocs if a.get('attributes', {}).get('is_default')),
-            allocs[0] if allocs else None
+    allocs = []
+    try:
+        response = requests.get(
+            f'{PTERODACTYL_URL}/api/client/servers/{server_id}',
+            headers=headers,
+            timeout=10
         )
-        if default:
-            attrs = default['attributes']
-            alloc = (attrs.get('ip'), attrs.get('port'))
+        if response.status_code == 200:
+            data = response.json().get('attributes', {}).get(
+                'relationships', {}).get('allocations', {}).get('data', [])
+            default_first = sorted(
+                data,
+                key=lambda a: not a.get('attributes', {}).get('is_default', False)
+            )
+            allocs = [
+                (a['attributes'].get('ip'), a['attributes'].get('port'))
+                for a in default_first
+            ]
+    except requests.RequestException as e:
+        logger.debug(f"Allocation lookup failed for {server_id}: {e}")
 
-    alloc_cache[server_id] = {'alloc': alloc, 'fetched': time.time()}
-    return alloc
+    alloc_cache[server_id] = {'allocs': allocs, 'fetched': time.time()}
+    return allocs
 
 
 def fetch_server_players(server_id):
-    """Query a server's Minecraft status and normalize the player data."""
-    alloc = get_server_allocation(server_id)
-    if not alloc:
+    """Query a server's Minecraft status and normalize the player data.
+
+    Tries every allocation (default first) until one answers SLP - the
+    default allocation isn't always the game port.
+    """
+    allocs = get_server_allocations(server_id)
+    if not allocs:
         return {'status': 'no_allocation', 'online': 0, 'max': 0, 'players': []}
 
-    ip, port = alloc
-    host = GAME_HOST_OVERRIDE or (ip if ip not in ('0.0.0.0', '::', '') else '127.0.0.1')
-    status = query_minecraft_status(host, port)
+    status = None
+    last_err = None
+    for ip, port in allocs:
+        host = GAME_HOST_OVERRIDE or (ip if ip not in ('0.0.0.0', '::', '') else '127.0.0.1')
+        try:
+            status = query_minecraft_status(host, port)
+            break
+        except Exception as e:
+            last_err = e
+
+    if status is None:
+        raise IOError(f"SLP failed on all {len(allocs)} allocations: {last_err}")
 
     players = status.get('players', {})
     names = [p.get('name', '') for p in players.get('sample', []) if p.get('name')]
@@ -295,19 +323,122 @@ def fetch_server_players(server_id):
     }
 
 
+# ---------- player activity tracking ----------
+
+def load_tracker():
+    """Load persisted player activity from disk."""
+    global player_tracker
+    try:
+        with open(TRACK_FILE, 'r') as f:
+            player_tracker = json_lib.load(f)
+        logger.info(f"Loaded player activity for {len(player_tracker)} servers")
+    except (IOError, ValueError):
+        player_tracker = {}
+
+
+def save_tracker():
+    """Persist player activity to disk."""
+    try:
+        tmp = TRACK_FILE + '.tmp'
+        with open(tmp, 'w') as f:
+            json_lib.dump(player_tracker, f)
+        os.replace(tmp, TRACK_FILE)
+    except IOError as e:
+        logger.warning(f"Could not save player log: {e}")
+
+
+def update_tracker(server_id, names):
+    """Record joins/leaves for a server. names=None means server unreachable."""
+    now = time.time()
+    names = set(names) if names is not None else set()
+
+    with tracker_lock:
+        t = player_tracker.setdefault(server_id, {'online': {}, 'last_seen': {}, 'log': []})
+        online = t['online']
+        changed = False
+
+        for name in names:
+            if name not in online:
+                online[name] = now
+                t['log'].append({'name': name, 'event': 'join', 'ts': now})
+                changed = True
+            t['last_seen'][name] = now
+
+        for name in list(online):
+            if name not in names:
+                t['log'].append({
+                    'name': name, 'event': 'leave', 'ts': now,
+                    'session_seconds': round(now - online.pop(name))
+                })
+                changed = True
+
+        if len(t['log']) > TRACK_LOG_MAX:
+            t['log'] = t['log'][-TRACK_LOG_MAX:]
+
+        if changed:
+            save_tracker()
+
+
+def get_tracked_servers():
+    """Return the list of server ids to sweep, refreshing from the API periodically."""
+    if time.time() - known_servers['fetched'] > SERVER_LIST_TTL:
+        try:
+            r = requests.get(f'{PTERODACTYL_URL}/api/client', headers=headers, timeout=10)
+            if r.status_code == 200:
+                known_servers['ids'] = [
+                    s['attributes']['identifier'] for s in r.json().get('data', [])
+                ]
+                known_servers['fetched'] = time.time()
+        except requests.RequestException as e:
+            logger.debug(f"Server list refresh failed: {e}")
+    return known_servers['ids']
+
+
+def player_tracker_loop():
+    """Background sweep: SLP every known MC server and record join/leave events."""
+    while True:
+        for sid in get_tracked_servers():
+            try:
+                data = fetch_server_players(sid)
+            except Exception as e:
+                logger.debug(f"Tracker sweep: {sid} unreachable: {e}")
+                continue  # unreachable / not a MC server - skip this tick
+            if data['status'] == 'online':
+                mc_servers_seen.add(sid)
+                update_tracker(sid, data['players'])
+            else:
+                update_tracker(sid, [])
+        time.sleep(TRACK_POLL_SEC)
+
+
 def players_data(server_id):
-    """Return cached-or-fresh player data dict for a server."""
+    """Return cached-or-fresh player data dict for a server, plus activity."""
     cached = player_cache.get(server_id)
     if cached and time.time() - cached['fetched'] < PLAYER_CACHE_TTL:
-        return cached['data']
+        data = cached['data']
+    else:
+        try:
+            data = fetch_server_players(server_id)
+        except Exception as e:
+            logger.debug(f"Player query failed for {server_id}: {e}")
+            data = {'status': 'offline', 'online': 0, 'max': 0, 'players': []}
+        player_cache[server_id] = {'data': data, 'fetched': time.time()}
 
-    try:
-        data = fetch_server_players(server_id)
-    except Exception as e:
-        logger.debug(f"Player query failed for {server_id}: {e}")
-        data = {'status': 'offline', 'online': 0, 'max': 0, 'players': []}
+    # Merge in tracked activity (join times, sessions)
+    with tracker_lock:
+        t = player_tracker.get(server_id, {'online': {}, 'last_seen': {}, 'log': []})
+        online_map = dict(t['online'])
+        log_tail = t['log'][-15:]
+        last_seen = dict(t['last_seen'])
 
-    player_cache[server_id] = {'data': data, 'fetched': time.time()}
+    now = time.time()
+    data = dict(data)
+    data['player_details'] = [
+        {'name': n, 'joined': online_map.get(n), 'seconds': round(now - online_map[n]) if n in online_map else None}
+        for n in data.get('players', [])
+    ]
+    data['log'] = log_tail
+    data['last_seen'] = last_seen
     return data
 
 
@@ -327,6 +458,21 @@ def get_players_public(server_id):
     CORS is open so the Pterodactyl panel page (different origin) can call it.
     """
     resp = jsonify(players_data(server_id))
+    resp.headers['Access-Control-Allow-Origin'] = '*'
+    return resp
+
+
+@app.route('/api/public/players/<server_id>/log')
+def get_players_log_public(server_id):
+    """Join/leave history and last-seen times for the panel widget."""
+    with tracker_lock:
+        t = player_tracker.get(server_id, {'online': {}, 'last_seen': {}, 'log': []})
+        data = {
+            'log': t['log'][-50:],
+            'last_seen': t['last_seen'],
+            'online': list(t['online'].keys())
+        }
+    resp = jsonify(data)
     resp.headers['Access-Control-Allow-Origin'] = '*'
     return resp
 
@@ -801,6 +947,9 @@ def connect_to_pterodactyl_console(server_id, ws_url, ws_token, client_sid):
             'server_id': server_id,
             'error': str(e)
         }, room=client_sid)
+
+load_tracker()
+threading.Thread(target=player_tracker_loop, daemon=True).start()
 
 if __name__ == '__main__':
     port = int(os.getenv('PORT', 8080))
