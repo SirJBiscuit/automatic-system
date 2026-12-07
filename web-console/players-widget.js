@@ -91,6 +91,8 @@
     var openCard = null;        // player name whose card is open
     var schedEditing = false;   // restart schedule editor open
     var quickOpen = false;      // quick-command grid open
+    var playersSort = 'recent'; // recent | top
+    var playersFilter = '';     // search text in the player history
     var cmdHistory = [];
     var histIdx = -1;
     var audioCtx = null;
@@ -620,11 +622,34 @@
             stat('Avg session', st.joins && st.total_seconds ? fmtDur(st.total_seconds / st.joins) : '—') +
             stat('Playtime today', st.today_seconds != null ? fmtDur(st.today_seconds) : '—') +
             stat('First seen', st.first_seen ? fmtAgo(st.first_seen) : '—') +
+            sessionHistory(name) +
             '<div style="font-size:9px;color:#6b7280;margin:6px 0 2px;letter-spacing:0.5px;">NOTES</div>' +
             '<textarea data-note="' + safe + '" rows="2" placeholder="Private admin notes..." ' +
             'style="width:100%;box-sizing:border-box;background:#1f2937;color:#e5e7eb;font-size:11px;' +
             'border:1px solid rgba(255,255,255,0.15);border-radius:6px;padding:5px 7px;resize:vertical;">' +
             esc(getNote(name)) + '</textarea></div>';
+    }
+
+    function sessionHistory(name) {
+        var d = lastData || {};
+        var lines = [];
+        var log = (d.log || []).slice().reverse();
+        for (var i = 0; i < log.length && lines.length < 3; i++) {
+            var ev = log[i];
+            if (ev.name !== name) continue;
+            if (ev.event === 'leave') {
+                lines.push(fmtDur(ev.session_seconds) + ' session, ended ' + fmtAgo(ev.ts));
+            } else {
+                lines.push('joined ' + fmtAgo(ev.ts));
+            }
+        }
+        if (!lines.length) return '';
+        var html = '<div style="font-size:9px;color:#6b7280;margin:6px 0 2px;letter-spacing:0.5px;">' +
+            'RECENT SESSIONS</div>';
+        for (var j = 0; j < lines.length; j++) {
+            html += '<div style="font-size:10px;color:#9ca3af;padding:1px 0;">' + esc(lines[j]) + '</div>';
+        }
+        return html;
     }
 
     function logRow(ev, onlineNames) {
@@ -647,8 +672,14 @@
             '<span style="margin-left:auto;color:#6b7280;flex-shrink:0;">' + fmtAgo(ev.ts) + '</span></div>';
     }
 
-    function renderPill() {
-        if (!serverId) return;
+    function uiBusy() {
+        // An input inside the pill has focus - don't wipe it with a re-render
+        var el = document.activeElement;
+        return !!(pill && el && pill.contains(el) && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
+    }
+
+    function renderPill(force) {
+        if (!serverId || (!force && uiBusy())) return;
         var w = ensurePill();
         applyPillStyle();
 
@@ -723,30 +754,56 @@
                     'border-top:1px solid rgba(255,255,255,0.08);">Server offline or not reachable</div>';
             }
 
-            // Recently-seen offline players (cards work for these too)
-            var offlineNames = (d && d.stats ? Object.keys(d.stats) : []).filter(function (n) {
+            // All players ever seen on the server (cards work for these too)
+            var allNames = (d && d.stats ? Object.keys(d.stats) : []);
+            if (playersFilter) {
+                var flt = playersFilter.toLowerCase();
+                allNames = allNames.filter(function (n) { return n.toLowerCase().indexOf(flt) !== -1; });
+            }
+            allNames.sort(playersSort === 'top'
+                ? function (a, b) { return (d.stats[b].total_seconds || 0) - (d.stats[a].total_seconds || 0); }
+                : function (a, b) { return (d.stats[b].last_seen || 0) - (d.stats[a].last_seen || 0); });
+            var onlineOnly = allNames.filter(function (n) {
                 return !d.players || d.players.indexOf(n) === -1;
-            }).sort(function (a, b) {
-                return (d.stats[b].last_seen || 0) - (d.stats[a].last_seen || 0);
-            }).slice(0, 5);
-            if (d && offlineNames.length) {
+            });
+            if (d && onlineOnly.length) {
+                var chip = function (mode, label) {
+                    var on = playersSort === mode;
+                    return '<button type="button" data-act="psort" data-mode="' + mode + '" style="' +
+                        'font-size:8px;padding:0 5px;border-radius:3px;cursor:pointer;border:1px solid ' +
+                        (on ? '#2563eb;background:#2563eb;color:#fff;' : 'rgba(255,255,255,0.15);background:none;color:#9ca3af;') +
+                        '">' + label + '</button>';
+                };
                 html += '<div class="pw-no-toggle" style="border-top:1px solid rgba(255,255,255,0.08);' +
-                    'padding:5px 0 3px;"><div style="padding:0 10px 3px;font-size:9px;font-weight:700;' +
-                    'letter-spacing:1px;color:#6b7280;">RECENTLY SEEN</div>';
-                for (var on = 0; on < offlineNames.length; on++) {
-                    var oname = esc(offlineNames[on]);
-                    html += '<div style="display:flex;align-items:center;gap:7px;padding:3px 10px;' +
+                    'padding:5px 0 3px;"><div style="display:flex;align-items:center;gap:5px;' +
+                    'padding:0 10px 3px;"><span style="font-size:9px;font-weight:700;letter-spacing:1px;' +
+                    'color:#6b7280;">PLAYERS (' + (d.stats ? Object.keys(d.stats).length : 0) + ')</span>' +
+                    '<span style="margin-left:auto;display:flex;gap:3px;">' +
+                    chip('recent', 'RECENT') + chip('top', 'TOP') + '</span></div>' +
+                    (Object.keys(d.stats).length > 8
+                        ? '<input id="pw-pfilter" type="text" placeholder="Search players..." value="' +
+                          esc(playersFilter) + '" style="width:calc(100% - 20px);box-sizing:border-box;' +
+                          'margin:0 10px 4px;background:#1f2937;color:#e5e7eb;font-size:10px;' +
+                          'border:1px solid rgba(255,255,255,0.15);border-radius:5px;padding:3px 7px;">'
+                        : '') +
+                    '<div style="max-height:' + (isMobile() ? '100px' : '140px') + ';overflow-y:auto;">';
+                for (var on = 0; on < onlineOnly.length; on++) {
+                    var oname = esc(onlineOnly[on]);
+                    var ost = d.stats[onlineOnly[on]];
+                    html += '<div style="display:flex;align-items:center;gap:6px;padding:2px 10px;' +
                         'font-size:11px;">' +
                         '<span data-act="card" data-name="' + oname + '" title="Player card" ' +
-                        'style="color:#6b7280;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' +
+                        'style="color:#9ca3af;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' +
                         'cursor:pointer;">' + oname + '</span>' +
                         '<span style="background:rgba(107,114,128,0.2);color:#9ca3af;border-radius:3px;' +
-                        'padding:0 4px;font-size:8px;font-weight:700;">OFFLINE</span>' +
-                        '<span style="margin-left:auto;color:#4b5563;font-size:10px;">' +
-                        fmtAgo(d.stats[offlineNames[on]].last_seen || 0) + '</span></div>';
+                        'padding:0 4px;font-size:8px;font-weight:700;flex-shrink:0;">OFFLINE</span>' +
+                        '<span style="margin-left:auto;color:#4b5563;font-size:10px;flex-shrink:0;" ' +
+                        'title="Last seen ' + fmtDate(ost.last_seen || 0) + ' \u00B7 ' + fmtDur(ost.total_seconds || 0) +
+                        ' total">' + (playersSort === 'top' ? fmtDur(ost.total_seconds || 0) : fmtAgo(ost.last_seen || 0)) +
+                        '</span></div>';
+                    if (openCard === onlineOnly[on]) html += playerCard(onlineOnly[on]);
                 }
-                if (openCard && offlineNames.indexOf(openCard) !== -1) html += playerCard(openCard);
-                html += '</div>';
+                html += '</div></div>';
             }
 
             if (settings.showChat && chatLog.length) {
@@ -825,9 +882,32 @@
                     '<option value="daily"' + (sched.mode === 'daily' ? ' selected' : '') + '>Daily at</option>' +
                     '<option value="interval"' + (sched.mode === 'interval' ? ' selected' : '') + '>Every</option></select>' +
                     (sched.mode === 'daily'
-                        ? '<input id="pw-sched-time" type="time" value="' + sched.time + '" ' +
-                          'style="background:#1f2937;color:#e5e7eb;border:1px solid rgba(255,255,255,0.15);' +
-                          'border-radius:4px;padding:1px 4px;font-size:10px;">'
+                        ? (function () {
+                            var tParts = (sched.time || '04:00').split(':');
+                            var selStyle = 'background:#1f2937;color:#e5e7eb;border:1px solid ' +
+                                'rgba(255,255,255,0.15);border-radius:4px;padding:1px 3px;font-size:10px;';
+                            var hrs = '';
+                            for (var h = 0; h < 24; h++) {
+                                var hh = String(h).padStart(2, '0');
+                                hrs += '<option value="' + hh + '"' + (hh === tParts[0] ? ' selected' : '') + '>' + hh + '</option>';
+                            }
+                            var mins = '';
+                            var seen = {};
+                            var mvals = [0, 15, 30, 45];
+                            if (tParts[1] && mvals.indexOf(parseInt(tParts[1], 10)) === -1) {
+                                mvals.push(parseInt(tParts[1], 10));
+                                mvals.sort(function (a, b) { return a - b; });
+                            }
+                            for (var m = 0; m < mvals.length; m++) {
+                                var mm = String(mvals[m]).padStart(2, '0');
+                                if (seen[mm]) continue;
+                                seen[mm] = 1;
+                                mins += '<option value="' + mm + '"' + (mm === tParts[1] ? ' selected' : '') + '>' + mm + '</option>';
+                            }
+                            return '<select id="pw-sched-hour" style="' + selStyle + '">' + hrs + '</select>' +
+                                '<span style="color:#6b7280;">:</span>' +
+                                '<select id="pw-sched-min" style="' + selStyle + '">' + mins + '</select>';
+                        })()
                         : '<input id="pw-sched-every" type="number" min="1" max="168" value="' + sched.every + '" ' +
                           'style="width:45px;background:#1f2937;color:#e5e7eb;border:1px solid ' +
                           'rgba(255,255,255,0.15);border-radius:4px;padding:1px 4px;font-size:10px;"> hours') +
@@ -893,6 +973,15 @@
             ta.addEventListener('input', function () { setNote(this.getAttribute('data-note'), this.value); });
             ta.addEventListener('click', function (e) { e.stopPropagation(); });
         });
+        var pfilter = w.querySelector('#pw-pfilter');
+        if (pfilter) {
+            pfilter.addEventListener('input', function () {
+                playersFilter = this.value;
+                renderPill(true);
+                var f = pill && pill.querySelector('#pw-pfilter');
+                if (f) { f.focus(); f.setSelectionRange(f.value.length, f.value.length); }
+            });
+        }
         if (expanded) fetchServers();
         positionGear();
     }
@@ -937,6 +1026,9 @@
                 } else if (act === 'clearmode') {
                     inputMode = null;
                     renderPill();
+                } else if (act === 'psort') {
+                    playersSort = this.getAttribute('data-mode');
+                    renderPill();
                 } else if (act === 'card') {
                     openCard = openCard === name ? null : name;
                     openMenu = null;
@@ -962,11 +1054,12 @@
                 } else if (act === 'sched-save') {
                     var s1 = loadSched();
                     var modeEl = w.querySelector('#pw-sched-mode');
-                    var timeEl = w.querySelector('#pw-sched-time');
+                    var hourEl = w.querySelector('#pw-sched-hour');
+                    var minEl = w.querySelector('#pw-sched-min');
                     var everyEl = w.querySelector('#pw-sched-every');
                     var skipEl = w.querySelector('#pw-sched-skip');
                     if (modeEl) s1.mode = modeEl.value;
-                    if (timeEl && timeEl.value) s1.time = timeEl.value;
+                    if (hourEl && minEl) s1.time = hourEl.value + ':' + minEl.value;
                     if (everyEl && everyEl.value) s1.every = Math.max(1, parseInt(everyEl.value, 10) || 6);
                     s1.skipOnline = skipEl ? skipEl.checked : false;
                     s1.enabled = true;

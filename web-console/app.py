@@ -335,11 +335,35 @@ def load_tracker():
         logger.info(f"Loaded player activity for {len(player_tracker)} servers")
     except (IOError, ValueError):
         player_tracker = {}
+    rebuild_stats()
     try:
         with open(MC_FILE, 'r') as f:
             mc_servers_seen.update(json_lib.load(f))
     except (IOError, ValueError):
         pass  # no saved MC server list yet
+
+
+def rebuild_stats():
+    """Rebuild per-player lifetime stats by replaying the stored event log.
+
+    Self-healing: fills in joins/first_seen/total_seconds for history that
+    predates the stats feature, and repairs any drift after crashes.
+    """
+    with tracker_lock:
+        for t in player_tracker.values():
+            stats = {}
+            for ev in t.get('log', []):
+                name = ev.get('name')
+                if not name:
+                    continue
+                st = stats.setdefault(name, {'joins': 0, 'total_seconds': 0, 'first_seen': ev.get('ts')})
+                if ev.get('event') == 'join':
+                    st['joins'] += 1
+                    if ev.get('ts'):
+                        st['first_seen'] = min(st['first_seen'], ev['ts'])
+                elif ev.get('event') == 'leave':
+                    st['total_seconds'] += ev.get('session_seconds', 0)
+            t['stats'] = stats
 
 
 def save_mc_servers():
