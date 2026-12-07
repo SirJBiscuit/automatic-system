@@ -26,6 +26,12 @@
         notifySound: false,
         showChat: true,
         showServers: true,
+        showSpark: true,
+        showHistory: true,
+        showCmds: true,
+        showSchedRow: true,
+        optVisible: true,
+        optPosition: 'bl',
         width: 260
     };
 
@@ -93,6 +99,16 @@
     var quickOpen = false;      // quick-command grid open
     var playersSort = 'recent'; // recent | top
     var playersFilter = '';     // search text in the player history
+
+    // ---------- optimization widget state ----------
+    var optPill = null;
+    var optExpanded = false;
+    var optData = null;         // last resources response attributes
+    var optTimer = null;
+    var optConfirm = null;      // {label, run} inline confirm for destructive actions
+    var optFlash = null;        // 'ok' | 'fail' | null
+    var tpsResult = null;       // {text, ts} last captured TPS line
+    var tpsPending = false;     // waiting for a tps output line
     var cmdHistory = [];
     var histIdx = -1;
     var audioCtx = null;
@@ -242,6 +258,12 @@
                             flashPill();
                             poll();
                         } else {
+                            // TPS result capture (triggered by the optimize widget)
+                            if (tpsPending && /\bTPS\b|ticks per second/i.test(line)) {
+                                tpsPending = false;
+                                tpsResult = { text: line.replace(/\[[^\]]*\]\s*/g, '').trim(), ts: Date.now() };
+                                renderOpt();
+                            }
                             // in-game chat: "<Name> message" (vanilla + most chat plugins)
                             var chat = line.match(/<([\w.-]+)>\s*(.+)/);
                             if (chat && settings.showChat) {
@@ -355,8 +377,36 @@
         skipOnline: false,    // skip restart while players are online
         anchor: 0,            // interval-mode anchor (ms)
         lastFired: 0,         // ms timestamp of the restart we last fired
-        firedWarns: {}        // {restartTs: [mins already broadcast]}
+        firedWarns: {},       // {restartTs: [mins already broadcast]}
+        tz: 'America/New_York' // timezone for daily mode (default EST)
     };
+
+    var SCHED_TZ = [
+        ['America/New_York', 'EST'],
+        ['America/Chicago', 'CST'],
+        ['America/Denver', 'MST'],
+        ['America/Los_Angeles', 'PST'],
+        ['UTC', 'UTC'],
+        ['Europe/London', 'GMT'],
+        ['Europe/Berlin', 'CET'],
+        ['Australia/Sydney', 'AEST']
+    ];
+
+    // Minutes+seconds since midnight in the schedule's timezone
+    function tzNow(tz) {
+        try {
+            var parts = new Intl.DateTimeFormat('en-US', {
+                timeZone: tz, hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+            }).formatToParts(new Date());
+            var p = {};
+            parts.forEach(function (x) { p[x.type] = x.value; });
+            var h = parseInt(p.hour, 10) % 24;
+            return h * 3600 + parseInt(p.minute, 10) * 60 + parseInt(p.second, 10);
+        } catch {
+            var d = new Date();
+            return d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds();
+        }
+    }
 
     function loadSched() {
         try {
@@ -379,11 +429,12 @@
             var k = Math.max(1, Math.ceil((now - anchor) / everyMs));
             return anchor + k * everyMs;
         }
+        // daily: next occurrence of HH:MM in the configured timezone
         var parts = (s.time || '04:00').split(':');
-        var next = new Date(now);
-        next.setHours(parseInt(parts[0], 10), parseInt(parts[1], 10), 0, 0);
-        if (next.getTime() <= now) next.setDate(next.getDate() + 1);
-        return next.getTime();
+        var target = parseInt(parts[0], 10) * 3600 + parseInt(parts[1], 10) * 60;
+        var delta = target - tzNow(s.tz);
+        if (delta <= -60) delta += 86400; // already passed today - schedule tomorrow
+        return now + Math.max(delta, 0) * 1000;
     }
 
     function checkSchedule() {
@@ -446,7 +497,8 @@
             .then(function (d) {
                 if (!d || !d.data) return;
                 serverList = d.data.map(function (s) {
-                    return { id: s.attributes.identifier, name: s.attributes.name };
+                    var lim = s.attributes.limits || {};
+                    return { id: s.attributes.identifier, name: s.attributes.name, memMb: lim.memory };
                 });
                 refreshServerCounts();
             })
@@ -673,9 +725,10 @@
     }
 
     function uiBusy() {
-        // An input inside the pill has focus - don't wipe it with a re-render
+        // An input inside a widget has focus - don't wipe it with a re-render
         var el = document.activeElement;
-        return !!(pill && el && pill.contains(el) && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
+        if (!el || !/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return false;
+        return !!((pill && pill.contains(el)) || (optPill && optPill.contains(el)));
     }
 
     function renderPill(force) {
@@ -713,7 +766,7 @@
                     (d.version ? ' \u00B7 ' + esc(d.version) : '') + '</div>';
             }
 
-            var spark = sparklineSvg();
+            var spark = settings.showSpark ? sparklineSvg() : '';
             if (spark) {
                 html += '<div class="pw-no-toggle" style="padding:0 10px 4px;opacity:0.9;">' + spark + '</div>';
             }
@@ -755,7 +808,7 @@
             }
 
             // All players ever seen on the server (cards work for these too)
-            var allNames = (d && d.stats ? Object.keys(d.stats) : []);
+            var allNames = (d && d.stats && settings.showHistory ? Object.keys(d.stats) : []);
             if (playersFilter) {
                 var flt = playersFilter.toLowerCase();
                 allNames = allNames.filter(function (n) { return n.toLowerCase().indexOf(flt) !== -1; });
@@ -857,7 +910,8 @@
             }
 
             // Scheduled auto-restart
-            var sched = loadSched();
+            var sched = settings.showSchedRow ? loadSched() : null;
+            if (sched) {
             var schedDesc = sched.enabled
                 ? 'next in ' + fmtDur((nextRestartTs(sched) - Date.now()) / 1000)
                 : 'off';
@@ -884,29 +938,39 @@
                     (sched.mode === 'daily'
                         ? (function () {
                             var tParts = (sched.time || '04:00').split(':');
+                            var h24 = parseInt(tParts[0], 10);
+                            var ampm = h24 >= 12 ? 'PM' : 'AM';
+                            var h12 = h24 % 12 || 12;
                             var selStyle = 'background:#1f2937;color:#e5e7eb;border:1px solid ' +
                                 'rgba(255,255,255,0.15);border-radius:4px;padding:1px 3px;font-size:10px;';
                             var hrs = '';
-                            for (var h = 0; h < 24; h++) {
-                                var hh = String(h).padStart(2, '0');
-                                hrs += '<option value="' + hh + '"' + (hh === tParts[0] ? ' selected' : '') + '>' + hh + '</option>';
+                            for (var h = 1; h <= 12; h++) {
+                                hrs += '<option value="' + h + '"' + (h === h12 ? ' selected' : '') + '>' + h + '</option>';
                             }
                             var mins = '';
-                            var seen = {};
                             var mvals = [0, 15, 30, 45];
                             if (tParts[1] && mvals.indexOf(parseInt(tParts[1], 10)) === -1) {
                                 mvals.push(parseInt(tParts[1], 10));
                                 mvals.sort(function (a, b) { return a - b; });
                             }
+                            var seen = {};
                             for (var m = 0; m < mvals.length; m++) {
                                 var mm = String(mvals[m]).padStart(2, '0');
                                 if (seen[mm]) continue;
                                 seen[mm] = 1;
                                 mins += '<option value="' + mm + '"' + (mm === tParts[1] ? ' selected' : '') + '>' + mm + '</option>';
                             }
+                            var tzs = SCHED_TZ.map(function (t) {
+                                return '<option value="' + t[0] + '"' + (t[0] === sched.tz ? ' selected' : '') +
+                                    '>' + t[1] + '</option>';
+                            }).join('');
                             return '<select id="pw-sched-hour" style="' + selStyle + '">' + hrs + '</select>' +
                                 '<span style="color:#6b7280;">:</span>' +
-                                '<select id="pw-sched-min" style="' + selStyle + '">' + mins + '</select>';
+                                '<select id="pw-sched-min" style="' + selStyle + '">' + mins + '</select>' +
+                                '<select id="pw-sched-ampm" style="' + selStyle + '">' +
+                                '<option' + (ampm === 'AM' ? ' selected' : '') + '>AM</option>' +
+                                '<option' + (ampm === 'PM' ? ' selected' : '') + '>PM</option></select>' +
+                                '<select id="pw-sched-tz" style="' + selStyle + '" title="Timezone">' + tzs + '</select>';
                         })()
                         : '<input id="pw-sched-every" type="number" min="1" max="168" value="' + sched.every + '" ' +
                           'style="width:45px;background:#1f2937;color:#e5e7eb;border:1px solid ' +
@@ -929,9 +993,11 @@
                     'border:none;color:#fff;border-radius:5px;padding:4px;cursor:pointer;font-size:10px;' +
                     'font-weight:700;">SAVE SCHEDULE</button></div>';
             }
+            }
 
             // Command bar: quick-command grid + input
             var modeLabel = inputMode ? inputMode.label + (inputMode.needs === 'target' ? ': target player' : '') : null;
+            if (settings.showCmds) {
             html += '<div class="pw-no-toggle" style="border-top:1px solid rgba(255,255,255,0.08);padding:7px 10px;">' +
                 '<button type="button" data-act="quick-toggle" style="width:100%;margin-bottom:6px;' +
                 'background:' + (quickOpen ? '#1d4ed8' : 'rgba(255,255,255,0.06)') + ';color:#93c5fd;' +
@@ -963,6 +1029,7 @@
                 'padding:4px 8px;border-radius:6px;border:none;cursor:pointer;color:#fff;' +
                 'background:' + (sendFlash === 'ok' ? '#16a34a' : sendFlash === 'fail' ? '#dc2626' : '#2563eb') + ';">' +
                 (sendFlash === 'ok' ? 'SENT' : sendFlash === 'fail' ? 'FAIL' : 'SEND') + '</button></div></div>';
+            }
         }
 
         w.innerHTML = html;
@@ -1056,10 +1123,17 @@
                     var modeEl = w.querySelector('#pw-sched-mode');
                     var hourEl = w.querySelector('#pw-sched-hour');
                     var minEl = w.querySelector('#pw-sched-min');
+                    var ampmEl = w.querySelector('#pw-sched-ampm');
+                    var tzEl = w.querySelector('#pw-sched-tz');
                     var everyEl = w.querySelector('#pw-sched-every');
                     var skipEl = w.querySelector('#pw-sched-skip');
                     if (modeEl) s1.mode = modeEl.value;
-                    if (hourEl && minEl) s1.time = hourEl.value + ':' + minEl.value;
+                    if (hourEl && minEl) {
+                        var hh = parseInt(hourEl.value, 10) % 12;
+                        if (ampmEl && ampmEl.value === 'PM') hh += 12;
+                        s1.time = String(hh).padStart(2, '0') + ':' + minEl.value;
+                    }
+                    if (tzEl) s1.tz = tzEl.value;
                     if (everyEl && everyEl.value) s1.every = Math.max(1, parseInt(everyEl.value, 10) || 6);
                     s1.skipOnline = skipEl ? skipEl.checked : false;
                     s1.enabled = true;
@@ -1109,6 +1183,222 @@
         }
     }
 
+    // ---------- optimization widget ----------
+
+    var OPT_ACTIONS = [
+        { label: 'Save world', cmd: 'save-all' },
+        { label: 'Clear item drops', cmd: 'kill @e[type=item]', confirm: true },
+        { label: 'Clear XP orbs', cmd: 'kill @e[type=experience_orb]' },
+        { label: 'Check TPS', cmd: 'tps', tps: true },
+        { label: 'Restart server', power: 'restart', confirm: true },
+        { label: 'Kill server', power: 'kill', confirm: true }
+    ];
+
+    function acKey() { return 'pw_autoclean_' + serverId; }
+
+    function loadAutoClean() {
+        try {
+            return Object.assign({ enabled: false, everyMin: 30, lastRun: 0 },
+                JSON.parse(localStorage.getItem(acKey()) || '{}'));
+        } catch {
+            return { enabled: false, everyMin: 30, lastRun: 0 };
+        }
+    }
+
+    function checkAutoClean() {
+        var ac = loadAutoClean();
+        if (!ac.enabled) return;
+        if (Date.now() - ac.lastRun < Math.max(5, ac.everyMin) * 60000) return;
+        ac.lastRun = Date.now();
+        localStorage.setItem(acKey(), JSON.stringify(ac));
+        execCmd('kill @e[type=item]');
+        execCmd('kill @e[type=experience_orb]');
+    }
+
+    function fmtBytes(b) {
+        if (b == null) return '--';
+        if (b >= 1073741824) return (b / 1073741824).toFixed(1) + ' GB';
+        if (b >= 1048576) return (b / 1048576).toFixed(0) + ' MB';
+        return (b / 1024).toFixed(0) + ' KB';
+    }
+
+    function ensureOpt() {
+        if (optPill && optPill.isConnected) return optPill;
+        optPill = document.createElement('div');
+        optPill.id = 'opt-widget';
+        optPill.addEventListener('click', function (e) {
+            if (e.target.closest('button, input, select, label, .pw-no-toggle')) return;
+            optExpanded = !optExpanded;
+            if (optExpanded) pollOpt();
+            renderOpt();
+        });
+        document.body.appendChild(optPill);
+        return optPill;
+    }
+
+    function optBar(label, pct, detail) {
+        var color = pct == null ? '#4b5563' : pct > 90 ? '#ef4444' : pct > 70 ? '#f59e0b' : '#22c55e';
+        return '<div style="padding:3px 0;">' +
+            '<div style="display:flex;justify-content:space-between;font-size:9px;color:#9ca3af;margin-bottom:2px;">' +
+            '<span>' + label + '</span><span>' + detail + '</span></div>' +
+            '<div style="height:5px;background:rgba(255,255,255,0.08);border-radius:3px;overflow:hidden;">' +
+            '<div style="height:100%;width:' + Math.min(100, pct || 0) + '%;background:' + color +
+            ';border-radius:3px;transition:width .4s ease;"></div></div></div>';
+    }
+
+    function renderOpt() {
+        if (!serverId || !settings.optVisible || uiBusy()) return;
+        var w = ensureOpt();
+        var p = POSITIONS[settings.optPosition] || POSITIONS.bl;
+        w.style.cssText = [
+            'position:fixed', 'z-index:9999',
+            'top:' + p.top, 'right:' + p.right, 'bottom:' + p.bottom, 'left:' + p.left,
+            'font-size:12px', 'width:' + (isMobile() ? 'min(72vw,230px)' : '230px'),
+            'color:#e5e7eb', 'background:rgba(17,24,39,0.95)',
+            'border:1px solid rgba(255,255,255,0.1)', 'border-radius:10px',
+            'box-shadow:0 4px 12px rgba(0,0,0,0.4)', 'overflow:hidden',
+            'cursor:pointer', 'user-select:none'
+        ].join(';');
+
+        var res = optData && optData.resources || {};
+        var state = optData && optData.current_state;
+        var running = state === 'running';
+        var memLimit = null;
+        if (serverList) {
+            for (var i = 0; i < serverList.length; i++) {
+                if (serverList[i].id === serverId && serverList[i].memMb) memLimit = serverList[i].memMb;
+            }
+        }
+        var memPct = (res.memory_bytes != null && memLimit)
+            ? Math.round(res.memory_bytes / (memLimit * 1048576) * 100) : null;
+
+        var html = '<div style="display:flex;align-items:center;gap:8px;padding:8px 12px;">' +
+            '<span style="width:8px;height:8px;border-radius:50%;flex-shrink:0;background:' +
+            (running ? '#22c55e;box-shadow:0 0 6px #22c55e;' : '#6b7280;') + '"></span>' +
+            '<span style="font-weight:600;letter-spacing:0.5px;">OPTIMIZE</span>' +
+            '<span style="margin-left:auto;font-weight:700;color:' +
+            (memPct != null && memPct > 90 ? '#ef4444' : '#e5e7eb') + ';">' +
+            (memPct != null ? memPct + '%' : '--') + '</span>' +
+            '<span style="color:#9ca3af;font-size:10px;">' + (optExpanded ? '\u25B2' : '\u25BC') + '</span></div>';
+
+        if (optExpanded) {
+            if (optConfirm) {
+                html += '<div class="pw-no-toggle" style="margin:0 10px 6px;padding:8px 10px;' +
+                    'background:rgba(220,38,38,0.12);border:1px solid rgba(239,68,68,0.4);' +
+                    'border-radius:8px;font-size:11px;">' +
+                    '<div style="margin-bottom:6px;color:#fca5a5;">' + esc(optConfirm.label) + '?</div>' +
+                    '<div style="display:flex;gap:6px;">' +
+                    '<button type="button" data-opt="confirm-no" style="flex:1;padding:4px;border-radius:5px;' +
+                    'border:1px solid rgba(255,255,255,0.2);background:rgba(255,255,255,0.06);color:#d1d5db;' +
+                    'cursor:pointer;font-size:11px;">Cancel</button>' +
+                    '<button type="button" data-opt="confirm-yes" style="flex:1;padding:4px;border-radius:5px;' +
+                    'border:none;background:#dc2626;color:#fff;cursor:pointer;font-size:11px;' +
+                    'font-weight:700;">Confirm</button></div></div>';
+            }
+
+            html += '<div class="pw-no-toggle" style="border-top:1px solid rgba(255,255,255,0.08);padding:6px 12px;">';
+            if (running || res.cpu_absolute != null) {
+                html += optBar('CPU', res.cpu_absolute, res.cpu_absolute != null ? res.cpu_absolute.toFixed(0) + '%' : '--') +
+                    optBar('RAM', memPct, fmtBytes(res.memory_bytes) + (memLimit ? ' / ' + memLimit + ' MB' : '')) +
+                    optBar('DISK', null, fmtBytes(res.disk_bytes)) +
+                    '<div style="display:flex;justify-content:space-between;font-size:9px;color:#6b7280;padding-top:2px;">' +
+                    '<span>State: ' + esc(state || 'unknown') + '</span>' +
+                    '<span>Up ' + fmtDur((res.uptime || 0) / 1000) + '</span></div>';
+            } else {
+                html += '<div style="color:#9ca3af;font-size:10px;">Server not running</div>';
+            }
+            html += '</div>';
+
+            if (tpsResult && Date.now() - tpsResult.ts < 120000) {
+                html += '<div class="pw-no-toggle" style="padding:3px 12px;font-size:10px;color:#86efac;">' +
+                    esc(tpsResult.text) + '</div>';
+            }
+
+            html += '<div class="pw-no-toggle" style="border-top:1px solid rgba(255,255,255,0.08);padding:7px 10px;">' +
+                '<div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;">' +
+                OPT_ACTIONS.map(function (a, i) {
+                    return '<button type="button" data-opt="act" data-idx="' + i + '" style="' +
+                        'font-size:10px;padding:4px 5px;border-radius:5px;cursor:pointer;text-align:left;' +
+                        'border:1px solid ' + (a.confirm ? 'rgba(239,68,68,0.4);color:#fca5a5;' : 'rgba(255,255,255,0.12);color:#d1d5db;') +
+                        'background:rgba(255,255,255,0.04);">' + esc(a.label) + '</button>';
+                }).join('') + '</div>' +
+                '<div style="display:flex;align-items:center;gap:6px;margin-top:6px;font-size:9px;color:#6b7280;">' +
+                '<span>AUTO-CLEAN items+XP</span>' +
+                '<input id="pw-ac-min" type="number" min="5" max="1440" value="' + loadAutoClean().everyMin + '" ' +
+                'style="width:40px;background:#1f2937;color:#e5e7eb;border:1px solid rgba(255,255,255,0.15);' +
+                'border-radius:4px;padding:1px 4px;font-size:10px;" title="Every N minutes">m' +
+                '<label class="pw-toggle pw-toggle-sm" style="margin-left:auto;" title="Enable auto-clean">' +
+                '<input type="checkbox" data-opt="ac-toggle"' + (loadAutoClean().enabled ? ' checked' : '') + '>' +
+                '<span class="pw-track"><span class="pw-knob"></span></span></label></div>' +
+                (optFlash ? '<div style="font-size:9px;color:' + (optFlash === 'ok' ? '#22c55e' : '#ef4444') +
+                    ';margin-top:4px;">' + (optFlash === 'ok' ? 'Action sent' : 'Action failed') + '</div>' : '') +
+                '</div>';
+        }
+
+        w.innerHTML = html;
+        w.querySelectorAll('[data-opt]').forEach(function (btn) {
+            btn.addEventListener('click', function (e) {
+                e.stopPropagation();
+                var act = this.getAttribute('data-opt');
+                if (act === 'confirm-yes') {
+                    var fn = optConfirm && optConfirm.run;
+                    optConfirm = null;
+                    if (fn) fn();
+                    renderOpt();
+                } else if (act === 'confirm-no') {
+                    optConfirm = null;
+                    renderOpt();
+                } else if (act === 'ac-toggle') {
+                    var ac = loadAutoClean();
+                    ac.enabled = this.checked;
+                    var minEl = w.querySelector('#pw-ac-min');
+                    if (minEl && minEl.value) ac.everyMin = Math.max(5, parseInt(minEl.value, 10) || 30);
+                    localStorage.setItem(acKey(), JSON.stringify(ac));
+                    renderOpt();
+                } else if (act === 'act') {
+                    var a = OPT_ACTIONS[parseInt(this.getAttribute('data-idx'), 10)];
+                    var run = function () {
+                        if (a.tps) { tpsPending = true; }
+                        var done = function (ok) {
+                            optFlash = ok ? 'ok' : 'fail';
+                            renderOpt();
+                            setTimeout(function () { optFlash = null; renderOpt(); }, 1500);
+                            if (ok) { pollOpt(); poll(); }
+                        };
+                        if (a.power) sendPower(a.power, done); else sendCommand(a.cmd, done);
+                    };
+                    if (a.confirm) {
+                        optConfirm = { label: 'Run ' + a.label.toLowerCase(), run: run };
+                        renderOpt();
+                    } else {
+                        run();
+                    }
+                }
+            });
+        });
+        var acMin = w.querySelector('#pw-ac-min');
+        if (acMin) {
+            acMin.addEventListener('change', function () {
+                var ac = loadAutoClean();
+                ac.everyMin = Math.max(5, parseInt(this.value, 10) || 30);
+                localStorage.setItem(acKey(), JSON.stringify(ac));
+            });
+        }
+    }
+
+    function pollOpt() {
+        if (!serverId || !settings.optVisible) return;
+        checkAutoClean();
+        fetch('/api/client/servers/' + serverId + '/resources', {
+            credentials: 'same-origin',
+            headers: { 'Accept': 'application/json' }
+        }).then(function (r) { return r.ok ? r.json() : null; })
+            .then(function (d) {
+                if (d && d.attributes) optData = d.attributes;
+                renderOpt();
+            }).catch(function () { /* keep last */ });
+    }
+
     // ---------- polling ----------
 
     function checkJoins(d) {
@@ -1153,8 +1443,15 @@
 
     function stop() {
         if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        if (optTimer) { clearInterval(optTimer); optTimer = null; }
         if (consoleWs) { try { consoleWs.close(); } catch { /* ignore */ } consoleWs = null; }
         if (pill) { pill.remove(); pill = null; }
+        if (optPill) { optPill.remove(); optPill = null; }
+        optData = null;
+        optExpanded = false;
+        optConfirm = null;
+        tpsResult = null;
+        tpsPending = false;
         lastData = null;
         lastNames = [];
         openMenu = null;
@@ -1270,7 +1567,21 @@
             settingRow('Show activity log', toggleHtml('pw-showlog')) +
             settingRow('Show live chat', toggleHtml('pw-showchat')) +
             settingRow('Show network servers', toggleHtml('pw-showservers')) +
+            settingRow('Show sparkline', toggleHtml('pw-showspark')) +
+            settingRow('Show player history', toggleHtml('pw-showhistory')) +
+            settingRow('Show command bar', toggleHtml('pw-showcmds')) +
+            settingRow('Show auto-restart', toggleHtml('pw-showsched')) +
             settingRow('Join/leave sounds', toggleHtml('pw-sound')) +
+
+            '<div style="font-size:11px;font-weight:700;letter-spacing:1px;color:#9ca3af;padding:12px 0 2px;">OPTIMIZATION WIDGET</div>' +
+
+            settingRow('Show widget', toggleHtml('pw-optvisible')) +
+            settingRow('Position', '<div style="display:flex;gap:4px;">' + ['tl', 'tr', 'bl', 'br'].map(function (p) {
+                return '<button type="button" data-opos="' + p + '" class="pw-opos-btn" style="' +
+                    'width:34px;height:30px;border-radius:6px;border:1px solid rgba(255,255,255,0.15);' +
+                    'background:rgba(255,255,255,0.05);color:#e5e7eb;cursor:pointer;font-size:11px;">' +
+                    p.toUpperCase() + '</button>';
+            }).join('') + '</div>') +
 
             '<div style="padding-top:12px;color:#6b7280;font-size:11px;">Settings save instantly and are ' +
             'stored in this browser.</div>' +
@@ -1316,6 +1627,42 @@
             settings.showServers = this.checked;
             applySettings();
         });
+        modal.querySelector('#pw-showspark').addEventListener('change', function () {
+            settings.showSpark = this.checked;
+            applySettings();
+        });
+        modal.querySelector('#pw-showhistory').addEventListener('change', function () {
+            settings.showHistory = this.checked;
+            applySettings();
+        });
+        modal.querySelector('#pw-showcmds').addEventListener('change', function () {
+            settings.showCmds = this.checked;
+            applySettings();
+        });
+        modal.querySelector('#pw-showsched').addEventListener('change', function () {
+            settings.showSchedRow = this.checked;
+            applySettings();
+        });
+        modal.querySelector('#pw-optvisible').addEventListener('change', function () {
+            settings.optVisible = this.checked;
+            if (this.checked && serverId) {
+                if (!optTimer) optTimer = setInterval(pollOpt, 10000);
+                renderOpt();
+                pollOpt();
+            } else {
+                if (optTimer) { clearInterval(optTimer); optTimer = null; }
+                if (optPill) { optPill.remove(); optPill = null; }
+            }
+            applySettings();
+        });
+        modal.querySelectorAll('.pw-opos-btn').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+                settings.optPosition = this.getAttribute('data-opos');
+                syncModal();
+                renderOpt();
+                applySettings();
+            });
+        });
         modal.querySelector('#pw-sound').addEventListener('change', function () {
             settings.notifySound = this.checked;
             applySettings();
@@ -1339,6 +1686,16 @@
         modal.querySelector('#pw-showlog').checked = settings.showLog;
         modal.querySelector('#pw-showchat').checked = settings.showChat;
         modal.querySelector('#pw-showservers').checked = settings.showServers;
+        modal.querySelector('#pw-showspark').checked = settings.showSpark;
+        modal.querySelector('#pw-showhistory').checked = settings.showHistory;
+        modal.querySelector('#pw-showcmds').checked = settings.showCmds;
+        modal.querySelector('#pw-showsched').checked = settings.showSchedRow;
+        modal.querySelector('#pw-optvisible').checked = settings.optVisible;
+        modal.querySelectorAll('.pw-opos-btn').forEach(function (btn) {
+            var active = btn.getAttribute('data-opos') === settings.optPosition;
+            btn.style.background = active ? '#2563eb' : 'rgba(255,255,255,0.05)';
+            btn.style.borderColor = active ? '#2563eb' : 'rgba(255,255,255,0.15)';
+        });
         modal.querySelector('#pw-sound').checked = settings.notifySound;
         modal.querySelectorAll('.pw-pos-btn').forEach(function (btn) {
             var active = btn.getAttribute('data-pos') === settings.position;
@@ -1383,6 +1740,11 @@
             poll();
             restartPoll();
             connectConsoleWs();
+            if (settings.optVisible) {
+                renderOpt();
+                pollOpt();
+                optTimer = setInterval(pollOpt, 10000);
+            }
         }
     }, ROUTE_CHECK_MS);
 })();
