@@ -137,6 +137,11 @@
         sec = Math.floor(sec);
         if (sec < 60) return sec + 's';
         if (sec < 3600) return Math.floor(sec / 60) + 'm';
+        if (sec >= 86400) {
+            var d = Math.floor(sec / 86400);
+            var rh = Math.floor((sec % 86400) / 3600);
+            return rh ? d + 'd ' + rh + 'h' : d + 'd';
+        }
         var h = Math.floor(sec / 3600);
         var m = Math.floor((sec % 3600) / 60);
         return m ? h + 'h ' + m + 'm' : h + 'h';
@@ -148,6 +153,10 @@
 
     function fmtClock(ts) {
         return new Date(ts * 1000).toLocaleTimeString();
+    }
+
+    function fmtDate(ts) {
+        return new Date(ts * 1000).toLocaleString();
     }
 
     var GEAR_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">' +
@@ -631,7 +640,7 @@
               'color:#ef4444;border-radius:3px;padding:0 3px;font-size:8px;font-weight:700;letter-spacing:0.5px;">LEFT</span>';
         var extra = (!join && ev.session_seconds) ? ' \u00B7 ' + fmtDur(ev.session_seconds) : '';
         return '<div style="display:flex;align-items:center;gap:5px;padding:2px 10px;font-size:10px;' +
-            'color:#9ca3af;line-height:1.5;" title="' + fmtClock(ev.ts) + '">' + dot + badge +
+            'color:#9ca3af;line-height:1.5;" title="' + fmtDate(ev.ts) + '">' + dot + badge +
             '<span style="color:#e5e7eb;font-weight:500;overflow:hidden;text-overflow:ellipsis;' +
             'white-space:nowrap;">' + esc(ev.name) + '</span>' +
             '<span style="color:#6b7280;flex-shrink:0;">' + extra + '</span>' +

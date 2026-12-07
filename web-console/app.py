@@ -50,7 +50,7 @@ alloc_cache = {}    # server_id -> {'alloc': (ip, port), 'fetched': float}
 
 # Player activity tracking (join/leave log, play duration, last seen)
 TRACK_POLL_SEC = int(os.environ.get('TRACK_POLL_SEC', '5'))  # background SLP sweep interval
-TRACK_LOG_MAX = 200          # max log events kept per server
+TRACK_LOG_MAX = 2000         # max log events kept per server (long-term history)
 TRACK_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'player_log.json')
 MC_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'mc_servers.json')
 SERVER_LIST_TTL = 60         # seconds between /api/client refreshes
@@ -454,7 +454,7 @@ def players_data(server_id):
     with tracker_lock:
         t = player_tracker.get(server_id, {'online': {}, 'last_seen': {}, 'log': [], 'stats': {}})
         online_map = dict(t['online'])
-        log_tail = t['log'][-15:]
+        log_tail = t['log'][-50:]
         last_seen = dict(t['last_seen'])
         raw_stats = dict(t.get('stats', {}))
 
