@@ -52,6 +52,7 @@ alloc_cache = {}    # server_id -> {'alloc': (ip, port), 'fetched': float}
 TRACK_POLL_SEC = int(os.environ.get('TRACK_POLL_SEC', '5'))  # background SLP sweep interval
 TRACK_LOG_MAX = 200          # max log events kept per server
 TRACK_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'player_log.json')
+MC_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'mc_servers.json')
 SERVER_LIST_TTL = 60         # seconds between /api/client refreshes
 
 tracker_lock = threading.Lock()
@@ -334,6 +335,22 @@ def load_tracker():
         logger.info(f"Loaded player activity for {len(player_tracker)} servers")
     except (IOError, ValueError):
         player_tracker = {}
+    try:
+        with open(MC_FILE, 'r') as f:
+            mc_servers_seen.update(json_lib.load(f))
+    except (IOError, ValueError):
+        pass  # no saved MC server list yet
+
+
+def save_mc_servers():
+    """Persist the set of servers that have answered a Minecraft ping."""
+    try:
+        tmp = MC_FILE + '.tmp'
+        with open(tmp, 'w') as f:
+            json_lib.dump(sorted(mc_servers_seen), f)
+        os.replace(tmp, MC_FILE)
+    except IOError as e:
+        logger.warning(f"Could not save MC server list: {e}")
 
 
 def save_tracker():
@@ -411,7 +428,9 @@ def player_tracker_loop():
                 logger.debug(f"Tracker sweep: {sid} unreachable: {e}")
                 continue  # unreachable / not a MC server - skip this tick
             if data['status'] == 'online':
-                mc_servers_seen.add(sid)
+                if sid not in mc_servers_seen:
+                    mc_servers_seen.add(sid)
+                    save_mc_servers()
                 update_tracker(sid, data['players'])
             else:
                 update_tracker(sid, [])
@@ -447,13 +466,26 @@ def players_data(server_id):
     ]
     data['log'] = log_tail
     data['last_seen'] = last_seen
+    data['is_mc'] = server_id in mc_servers_seen
+
+    # Playtime today per player: completed sessions since local midnight + active
+    lt = time.localtime(now)
+    day_start = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+    today_secs = {}
+    for ev in t.get('log', []):
+        if ev.get('ts', 0) >= day_start and ev.get('session_seconds'):
+            today_secs[ev['name']] = today_secs.get(ev['name'], 0) + ev['session_seconds']
+    for name, joined_at in online_map.items():
+        today_secs[name] = today_secs.get(name, 0) + round(now - max(joined_at, day_start))
+
     # Lifetime stats per player - active session counted into total_seconds
     data['stats'] = {
         name: {
             'joins': st.get('joins', 0),
             'first_seen': st.get('first_seen'),
             'last_seen': last_seen.get(name),
-            'total_seconds': st.get('total_seconds', 0) + (round(now - online_map[name]) if name in online_map else 0)
+            'total_seconds': st.get('total_seconds', 0) + (round(now - online_map[name]) if name in online_map else 0),
+            'today_seconds': today_secs.get(name, 0)
         }
         for name, st in raw_stats.items()
     }

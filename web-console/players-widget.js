@@ -90,6 +90,7 @@
     var countsFetched = 0;
     var openCard = null;        // player name whose card is open
     var schedEditing = false;   // restart schedule editor open
+    var quickOpen = false;      // quick-command grid open
     var cmdHistory = [];
     var histIdx = -1;
     var audioCtx = null;
@@ -334,14 +335,23 @@
 
     function schedKey() { return 'pw_restart_' + serverId; }
 
+    var SCHED_DEFAULTS = {
+        enabled: false,
+        mode: 'daily',        // daily | interval
+        time: '04:00',
+        every: 6,             // hours, for interval mode
+        warns: [5, 1],        // broadcast N minutes before
+        skipOnline: false,    // skip restart while players are online
+        anchor: 0,            // interval-mode anchor (ms)
+        lastFired: 0,         // ms timestamp of the restart we last fired
+        firedWarns: {}        // {restartTs: [mins already broadcast]}
+    };
+
     function loadSched() {
         try {
-            return Object.assign(
-                { enabled: false, time: '04:00', warn: true, lastFired: '', warned: '' },
-                JSON.parse(localStorage.getItem(schedKey()) || '{}')
-            );
+            return Object.assign({}, SCHED_DEFAULTS, JSON.parse(localStorage.getItem(schedKey()) || '{}'));
         } catch {
-            return { enabled: false, time: '04:00', warn: true, lastFired: '', warned: '' };
+            return Object.assign({}, SCHED_DEFAULTS);
         }
     }
 
@@ -349,32 +359,52 @@
         localStorage.setItem(schedKey(), JSON.stringify(s));
     }
 
+    // Next scheduled restart as a ms timestamp (always in the future)
+    function nextRestartTs(s) {
+        var now = Date.now();
+        if (s.mode === 'interval') {
+            var everyMs = Math.max(1, s.every) * 3600000;
+            var anchor = s.anchor || now;
+            var k = Math.max(1, Math.ceil((now - anchor) / everyMs));
+            return anchor + k * everyMs;
+        }
+        var parts = (s.time || '04:00').split(':');
+        var next = new Date(now);
+        next.setHours(parseInt(parts[0], 10), parseInt(parts[1], 10), 0, 0);
+        if (next.getTime() <= now) next.setDate(next.getDate() + 1);
+        return next.getTime();
+    }
+
     function checkSchedule() {
         var s = loadSched();
-        if (!s.enabled || !s.time) return;
-        var now = new Date();
-        var today = now.toDateString();
-        var hm = String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
+        if (!s.enabled) return;
+        var now = Date.now();
+        var next = nextRestartTs(s);
 
-        if (s.warn && s.warned !== today) {
-            var parts = s.time.split(':');
-            var warnAt = new Date(now);
-            warnAt.setHours(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, 0, 0);
-            var whm = String(warnAt.getHours()).padStart(2, '0') + ':' + String(warnAt.getMinutes()).padStart(2, '0');
-            if (hm === whm) {
-                s.warned = today;
+        // warning broadcasts
+        var pending = s.firedWarns[String(next)] || [];
+        for (var i = 0; i < s.warns.length; i++) {
+            var m = s.warns[i];
+            if (now >= next - m * 60000 && pending.indexOf(m) === -1) {
+                pending.push(m);
+                s.firedWarns = {};
+                s.firedWarns[String(next)] = pending;
                 saveSched(s);
-                execCmd('say Server restarting in 1 minute!');
-                return;
+                execCmd('say Server restarting in ' + m + ' minute' + (m === 1 ? '' : 's') + '!');
             }
         }
-        if (hm === s.time && s.lastFired !== today) {
-            s.lastFired = today;
-            saveSched(s);
-            sendPower('restart', function (ok) {
-                if (!ok) execCmd('say Scheduled restart failed - check panel');
-            });
+
+        if (now < next || s.lastFired === next) return;
+        s.lastFired = next;
+        if (s.mode === 'interval') s.anchor = next; // next cycle counts from this restart
+        saveSched(s);
+        if (s.skipOnline && lastData && lastData.status === 'online' && lastData.online > 0) {
+            execCmd('say Scheduled restart skipped - players are online');
+            return;
         }
+        sendPower('restart', function (ok) {
+            if (!ok) execCmd('say Scheduled restart failed - check panel');
+        });
     }
 
     // ---------- per-player notes (localStorage) ----------
@@ -570,12 +600,17 @@
             '<img src="https://minotar.net/helm/' + encodeURIComponent(safe) + '/32.png" width="32" height="32" ' +
             'alt="" style="border-radius:6px;" onerror="this.style.display=\'none\'">' +
             '<div><div style="font-weight:700;font-size:12px;color:#e5e7eb;">' + safe + '</div>' +
-            '<div style="font-size:10px;color:#22c55e;">Online' +
-            (joined && joined.seconds != null ? ' \u00B7 ' + fmtDur(joined.seconds) + ' session' : '') + '</div></div></div>' +
+            '<div style="font-size:10px;">' + (joined
+                ? '<span style="color:#22c55e;">\u25CF ONLINE' +
+                  (joined.seconds != null ? ' \u00B7 ' + fmtDur(joined.seconds) + ' session' : '') + '</span>'
+                : '<span style="color:#6b7280;">\u25CF OFFLINE' +
+                  (st.last_seen ? ' \u00B7 seen ' + fmtAgo(st.last_seen) : '') + '</span>') +
+            '</div></div></div>' +
             stat('Joins', st.joins != null ? st.joins : '—') +
             stat('Total playtime', st.total_seconds != null ? fmtDur(st.total_seconds) : '—') +
+            stat('Avg session', st.joins && st.total_seconds ? fmtDur(st.total_seconds / st.joins) : '—') +
+            stat('Playtime today', st.today_seconds != null ? fmtDur(st.today_seconds) : '—') +
             stat('First seen', st.first_seen ? fmtAgo(st.first_seen) : '—') +
-            stat('Last seen', st.last_seen ? fmtAgo(st.last_seen) : '—') +
             '<div style="font-size:9px;color:#6b7280;margin:6px 0 2px;letter-spacing:0.5px;">NOTES</div>' +
             '<textarea data-note="' + safe + '" rows="2" placeholder="Private admin notes..." ' +
             'style="width:100%;box-sizing:border-box;background:#1f2937;color:#e5e7eb;font-size:11px;' +
@@ -583,16 +618,20 @@
             esc(getNote(name)) + '</textarea></div>';
     }
 
-    function logRow(ev) {
+    function logRow(ev, onlineNames) {
         var join = ev.event === 'join';
+        var isOn = onlineNames && onlineNames.indexOf(ev.name) !== -1;
+        var dot = '<span style="width:6px;height:6px;border-radius:50%;flex-shrink:0;display:inline-block;' +
+            'background:' + (isOn ? '#22c55e;box-shadow:0 0 4px #22c55e;' : '#4b5563') + ';" ' +
+            'title="' + (isOn ? 'Online now' : 'Offline') + '"></span>';
         var badge = join
             ? '<span style="display:inline-block;min-width:26px;text-align:center;background:rgba(34,197,94,0.15);' +
               'color:#22c55e;border-radius:3px;padding:0 3px;font-size:8px;font-weight:700;letter-spacing:0.5px;">JOIN</span>'
             : '<span style="display:inline-block;min-width:26px;text-align:center;background:rgba(239,68,68,0.15);' +
               'color:#ef4444;border-radius:3px;padding:0 3px;font-size:8px;font-weight:700;letter-spacing:0.5px;">LEFT</span>';
         var extra = (!join && ev.session_seconds) ? ' \u00B7 ' + fmtDur(ev.session_seconds) : '';
-        return '<div style="display:flex;align-items:baseline;gap:6px;padding:2px 10px;font-size:10px;' +
-            'color:#9ca3af;line-height:1.5;" title="' + fmtClock(ev.ts) + '">' + badge +
+        return '<div style="display:flex;align-items:center;gap:5px;padding:2px 10px;font-size:10px;' +
+            'color:#9ca3af;line-height:1.5;" title="' + fmtClock(ev.ts) + '">' + dot + badge +
             '<span style="color:#e5e7eb;font-weight:500;overflow:hidden;text-overflow:ellipsis;' +
             'white-space:nowrap;">' + esc(ev.name) + '</span>' +
             '<span style="color:#6b7280;flex-shrink:0;">' + extra + '</span>' +
@@ -606,6 +645,7 @@
 
         var d = lastData;
         var online = d && d.status === 'online';
+        var notMc = d && d.is_mc === false;
         var pad = (settings.size === 'compact' || isMobile()) ? '6px 10px' : '9px 12px';
 
         var html = '<div style="display:flex;align-items:center;gap:8px;padding:' + pad + ';">' +
@@ -617,10 +657,15 @@
             '<button type="button" data-act="refresh" title="Refresh" style="background:none;border:none;' +
             'color:#9ca3af;cursor:pointer;font-size:13px;padding:0;line-height:1;">\u21BB</button>' +
             '<span style="margin-left:auto;font-weight:700;">' +
-            (online ? d.online + ' / ' + d.max : '--') + '</span>' +
+            (online ? d.online + ' / ' + d.max : (notMc ? 'N/A' : '--')) + '</span>' +
             '<span style="color:#9ca3af;font-size:10px;">' + (expanded ? '\u25B2' : '\u25BC') + '</span></div>';
 
         if (expanded) {
+            if (notMc) {
+                html += '<div class="pw-no-toggle" style="padding:8px 12px;color:#9ca3af;font-size:11px;' +
+                    'border-top:1px solid rgba(255,255,255,0.08);">Player tracking unavailable - ' +
+                    'not detected as a Minecraft server</div>';
+            } else {
             if (online && d.motd) {
                 html += '<div style="padding:2px 12px 5px;color:#6b7280;font-size:10px;' +
                     'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' +
@@ -669,6 +714,32 @@
                     'border-top:1px solid rgba(255,255,255,0.08);">Server offline or not reachable</div>';
             }
 
+            // Recently-seen offline players (cards work for these too)
+            var offlineNames = (d && d.stats ? Object.keys(d.stats) : []).filter(function (n) {
+                return !d.players || d.players.indexOf(n) === -1;
+            }).sort(function (a, b) {
+                return (d.stats[b].last_seen || 0) - (d.stats[a].last_seen || 0);
+            }).slice(0, 5);
+            if (d && offlineNames.length) {
+                html += '<div class="pw-no-toggle" style="border-top:1px solid rgba(255,255,255,0.08);' +
+                    'padding:5px 0 3px;"><div style="padding:0 10px 3px;font-size:9px;font-weight:700;' +
+                    'letter-spacing:1px;color:#6b7280;">RECENTLY SEEN</div>';
+                for (var on = 0; on < offlineNames.length; on++) {
+                    var oname = esc(offlineNames[on]);
+                    html += '<div style="display:flex;align-items:center;gap:7px;padding:3px 10px;' +
+                        'font-size:11px;">' +
+                        '<span data-act="card" data-name="' + oname + '" title="Player card" ' +
+                        'style="color:#6b7280;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' +
+                        'cursor:pointer;">' + oname + '</span>' +
+                        '<span style="background:rgba(107,114,128,0.2);color:#9ca3af;border-radius:3px;' +
+                        'padding:0 4px;font-size:8px;font-weight:700;">OFFLINE</span>' +
+                        '<span style="margin-left:auto;color:#4b5563;font-size:10px;">' +
+                        fmtAgo(d.stats[offlineNames[on]].last_seen || 0) + '</span></div>';
+                }
+                if (openCard && offlineNames.indexOf(openCard) !== -1) html += playerCard(openCard);
+                html += '</div>';
+            }
+
             if (settings.showChat && chatLog.length) {
                 html += '<div class="pw-no-toggle" style="border-top:1px solid rgba(255,255,255,0.08);' +
                     'padding:6px 0 4px;"><div style="padding:0 10px 3px;font-size:10px;font-weight:700;' +
@@ -690,8 +761,9 @@
                     'letter-spacing:1px;color:#6b7280;">RECENT</div>' +
                     '<div style="max-height:' + (isMobile() ? '90px' : '120px') + ';overflow-y:auto;">';
                 var log = d.log.slice().reverse();
-                for (var j = 0; j < log.length; j++) html += logRow(log[j]);
+                for (var j = 0; j < log.length; j++) html += logRow(log[j], d.players);
                 html += '</div></div>';
+            }
             }
 
             if (settings.showServers && serverList && serverList.length > 1) {
@@ -720,41 +792,73 @@
 
             // Scheduled auto-restart
             var sched = loadSched();
+            var schedDesc = sched.enabled
+                ? 'next in ' + fmtDur((nextRestartTs(sched) - Date.now()) / 1000)
+                : 'off';
             html += '<div class="pw-no-toggle" style="border-top:1px solid rgba(255,255,255,0.08);' +
                 'padding:5px 10px;font-size:10px;color:#6b7280;display:flex;align-items:center;gap:6px;">' +
-                '<span title="Scheduled daily restart - fires while this panel tab is open">' +
-                'AUTO-RESTART</span>';
-            if (schedEditing) {
-                html += '<input id="pw-sched-time" type="time" value="' + sched.time + '" ' +
-                    'style="background:#1f2937;color:#e5e7eb;border:1px solid rgba(255,255,255,0.15);' +
-                    'border-radius:4px;padding:1px 4px;font-size:10px;">' +
-                    '<label style="display:flex;align-items:center;gap:3px;cursor:pointer;">' +
-                    '<input id="pw-sched-warn" type="checkbox"' + (sched.warn ? ' checked' : '') + '>warn</label>' +
-                    '<button type="button" data-act="sched-save" style="margin-left:auto;background:#2563eb;' +
-                    'border:none;color:#fff;border-radius:4px;padding:2px 7px;cursor:pointer;font-size:10px;' +
-                    'font-weight:700;">SAVE</button>';
-            } else {
-                html += '<span style="color:' + (sched.enabled ? '#22c55e' : '#6b7280') + ';">' +
-                    (sched.enabled ? 'daily ' + sched.time : 'off') + '</span>' +
-                    '<button type="button" data-act="sched-edit" style="margin-left:auto;background:none;' +
-                    'border:1px solid rgba(255,255,255,0.15);color:#9ca3af;border-radius:4px;padding:1px 6px;' +
-                    'cursor:pointer;font-size:10px;">EDIT</button>' +
-                    '<button type="button" data-act="sched-toggle" style="background:none;' +
-                    'border:1px solid rgba(255,255,255,0.15);color:' + (sched.enabled ? '#fca5a5' : '#86efac') +
-                    ';border-radius:4px;padding:1px 6px;cursor:pointer;font-size:10px;">' +
-                    (sched.enabled ? 'OFF' : 'ON') + '</button>';
-            }
-            html += '</div>';
+                '<span title="Scheduled restart - fires while this panel tab is open">AUTO-RESTART</span>' +
+                '<span style="color:' + (sched.enabled ? '#22c55e' : '#6b7280') + ';">' + schedDesc + '</span>' +
+                '<button type="button" data-act="sched-edit" style="margin-left:auto;background:none;' +
+                'border:1px solid rgba(255,255,255,0.15);color:#9ca3af;border-radius:4px;padding:1px 6px;' +
+                'cursor:pointer;font-size:10px;">' + (schedEditing ? 'CLOSE' : 'EDIT') + '</button>' +
+                '<label class="pw-toggle pw-toggle-sm" title="Enable schedule">' +
+                '<input type="checkbox" data-act="sched-toggle"' + (sched.enabled ? ' checked' : '') + '>' +
+                '<span class="pw-track"><span class="pw-knob"></span></span></label>' +
+                '</div>';
 
-            // Command bar: quick-command dropdown + input
+            if (schedEditing) {
+                html += '<div class="pw-no-toggle" style="margin:0 10px 6px;padding:8px;background:#0b1220;' +
+                    'border:1px solid rgba(255,255,255,0.1);border-radius:8px;font-size:10px;color:#d1d5db;">' +
+                    '<div style="display:flex;align-items:center;gap:6px;margin-bottom:6px;">' +
+                    '<select id="pw-sched-mode" style="background:#1f2937;color:#e5e7eb;border:1px solid ' +
+                    'rgba(255,255,255,0.15);border-radius:4px;padding:2px 4px;font-size:10px;">' +
+                    '<option value="daily"' + (sched.mode === 'daily' ? ' selected' : '') + '>Daily at</option>' +
+                    '<option value="interval"' + (sched.mode === 'interval' ? ' selected' : '') + '>Every</option></select>' +
+                    (sched.mode === 'daily'
+                        ? '<input id="pw-sched-time" type="time" value="' + sched.time + '" ' +
+                          'style="background:#1f2937;color:#e5e7eb;border:1px solid rgba(255,255,255,0.15);' +
+                          'border-radius:4px;padding:1px 4px;font-size:10px;">'
+                        : '<input id="pw-sched-every" type="number" min="1" max="168" value="' + sched.every + '" ' +
+                          'style="width:45px;background:#1f2937;color:#e5e7eb;border:1px solid ' +
+                          'rgba(255,255,255,0.15);border-radius:4px;padding:1px 4px;font-size:10px;"> hours') +
+                    '</div>' +
+                    '<div style="display:flex;align-items:center;gap:4px;margin-bottom:6px;">' +
+                    '<span style="color:#6b7280;">Warn:</span>' +
+                    [10, 5, 1].map(function (m) {
+                        var on = sched.warns.indexOf(m) !== -1;
+                        return '<button type="button" data-act="sched-warn" data-min="' + m + '" style="' +
+                            'font-size:9px;padding:1px 6px;border-radius:4px;cursor:pointer;border:1px solid ' +
+                            (on ? '#2563eb;background:#2563eb;color:#fff;' : 'rgba(255,255,255,0.15);background:none;color:#9ca3af;') +
+                            '">' + m + 'm</button>';
+                    }).join('') +
+                    '</div>' +
+                    '<label style="display:flex;align-items:center;gap:5px;margin-bottom:6px;cursor:pointer;">' +
+                    '<input id="pw-sched-skip" type="checkbox"' + (sched.skipOnline ? ' checked' : '') + '>' +
+                    'Skip while players are online</label>' +
+                    '<button type="button" data-act="sched-save" style="width:100%;background:#2563eb;' +
+                    'border:none;color:#fff;border-radius:5px;padding:4px;cursor:pointer;font-size:10px;' +
+                    'font-weight:700;">SAVE SCHEDULE</button></div>';
+            }
+
+            // Command bar: quick-command grid + input
             var modeLabel = inputMode ? inputMode.label + (inputMode.needs === 'target' ? ': target player' : '') : null;
             html += '<div class="pw-no-toggle" style="border-top:1px solid rgba(255,255,255,0.08);padding:7px 10px;">' +
-                '<select id="pw-quickcmd" style="width:100%;margin-bottom:6px;background:#1f2937;color:#e5e7eb;' +
-                'border:1px solid rgba(255,255,255,0.15);border-radius:6px;padding:4px 6px;font-size:11px;">' +
-                '<option value="">Quick command\u2026</option>' +
-                SERVER_CMDS.map(function (c, i) {
-                    return '<option value="' + i + '">' + esc(c.label) + '</option>';
-                }).join('') + '</select>' +
+                '<button type="button" data-act="quick-toggle" style="width:100%;margin-bottom:6px;' +
+                'background:' + (quickOpen ? '#1d4ed8' : 'rgba(255,255,255,0.06)') + ';color:#93c5fd;' +
+                'border:1px solid rgba(255,255,255,0.15);border-radius:6px;padding:4px 6px;font-size:10px;' +
+                'font-weight:700;cursor:pointer;letter-spacing:0.5px;">\u26A1 COMMANDS ' +
+                (quickOpen ? '\u25B4' : '\u25BE') + '</button>' +
+                (quickOpen
+                    ? '<div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;margin-bottom:6px;">' +
+                      SERVER_CMDS.map(function (c, i) {
+                          return '<button type="button" data-act="qcmd" data-idx="' + i + '" style="' +
+                              'font-size:10px;padding:4px 5px;border-radius:5px;cursor:pointer;text-align:left;' +
+                              'border:1px solid rgba(255,255,255,0.12);background:rgba(255,255,255,0.04);' +
+                              'color:#d1d5db;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" ' +
+                              'title="' + esc(c.cmd) + '">' + esc(c.label) + '</button>';
+                      }).join('') + '</div>'
+                    : '') +
                 (modeLabel
                     ? '<div style="display:flex;align-items:center;gap:5px;margin-bottom:4px;">' +
                       '<span style="font-size:10px;color:#93c5fd;">' + esc(modeLabel) + '</span>' +
@@ -798,6 +902,12 @@
                 } else if (act === 'menu') {
                     openMenu = openMenu === name ? null : name;
                     renderPill();
+                } else if (act === 'quick-toggle') {
+                    quickOpen = !quickOpen;
+                    renderPill();
+                } else if (act === 'qcmd') {
+                    var qc = SERVER_CMDS[parseInt(this.getAttribute('data-idx'), 10)];
+                    runCommand({ label: qc.label, cmd: qc.cmd, needs: qc.needs });
                 } else if (act === 'pcmd') {
                     var c = PLAYER_CMDS[parseInt(this.getAttribute('data-idx'), 10)];
                     openMenu = null;
@@ -825,22 +935,34 @@
                 } else if (act === 'goto') {
                     window.location.href = '/server/' + this.getAttribute('data-srv');
                 } else if (act === 'sched-edit') {
-                    schedEditing = true;
+                    schedEditing = !schedEditing;
                     renderPill();
                 } else if (act === 'sched-toggle') {
                     var s0 = loadSched();
-                    s0.enabled = !s0.enabled;
+                    s0.enabled = this.checked;
+                    if (s0.enabled && s0.mode === 'interval' && !s0.anchor) s0.anchor = Date.now();
                     saveSched(s0);
+                    renderPill();
+                } else if (act === 'sched-warn') {
+                    var s2 = loadSched();
+                    var min = parseInt(this.getAttribute('data-min'), 10);
+                    var idx = s2.warns.indexOf(min);
+                    if (idx === -1) s2.warns.push(min); else s2.warns.splice(idx, 1);
+                    saveSched(s2);
                     renderPill();
                 } else if (act === 'sched-save') {
                     var s1 = loadSched();
+                    var modeEl = w.querySelector('#pw-sched-mode');
                     var timeEl = w.querySelector('#pw-sched-time');
-                    var warnEl = w.querySelector('#pw-sched-warn');
+                    var everyEl = w.querySelector('#pw-sched-every');
+                    var skipEl = w.querySelector('#pw-sched-skip');
+                    if (modeEl) s1.mode = modeEl.value;
                     if (timeEl && timeEl.value) s1.time = timeEl.value;
-                    s1.warn = warnEl ? warnEl.checked : true;
+                    if (everyEl && everyEl.value) s1.every = Math.max(1, parseInt(everyEl.value, 10) || 6);
+                    s1.skipOnline = skipEl ? skipEl.checked : false;
                     s1.enabled = true;
-                    s1.lastFired = '';
-                    s1.warned = '';
+                    s1.anchor = Date.now(); // interval mode counts from now
+                    s1.firedWarns = {};
                     saveSched(s1);
                     schedEditing = false;
                     renderPill();
@@ -861,16 +983,6 @@
                 }
             });
         });
-
-        var sel = w.querySelector('#pw-quickcmd');
-        if (sel) {
-            sel.addEventListener('change', function () {
-                if (this.value === '') return;
-                var c = SERVER_CMDS[parseInt(this.value, 10)];
-                this.value = '';
-                runCommand({ label: c.label, cmd: c.cmd, needs: c.needs });
-            });
-        }
 
         var input = w.querySelector('#pw-msg-input');
         if (input) {
@@ -996,7 +1108,10 @@
         '.pw-toggle input:checked + .pw-track{background:linear-gradient(135deg,#3b82f6,#2563eb);' +
         'border-color:rgba(59,130,246,0.6);box-shadow:inset 0 1px 3px rgba(0,0,0,0.4),0 0 8px rgba(59,130,246,0.5);}' +
         '.pw-toggle input:checked + .pw-track .pw-knob{left:22px;}' +
-        '.pw-toggle:active .pw-knob{transform:scale(0.85);}';
+        '.pw-toggle:active .pw-knob{transform:scale(0.85);}' +
+        '.pw-toggle-sm{width:30px;height:16px;}' +
+        '.pw-toggle-sm .pw-knob{width:11px;height:11px;}' +
+        '.pw-toggle-sm input:checked + .pw-track .pw-knob{left:15px;}';
 
     function toggleHtml(id) {
         return '<label class="pw-toggle"><input type="checkbox" id="' + id + '">' +
@@ -1026,7 +1141,6 @@
         }).join('');
 
         modal.innerHTML =
-            '<style>' + TOGGLE_CSS + '</style>' +
             '<div style="width:360px;max-width:92vw;max-height:85vh;overflow-y:auto;background:#111827;' +
             'border:1px solid rgba(255,255,255,0.12);' +
             'border-radius:12px;box-shadow:0 10px 40px rgba(0,0,0,0.6);color:#e5e7eb;font-size:13px;">' +
@@ -1148,6 +1262,10 @@
     });
 
     // ---------- SPA navigation watcher ----------
+
+    var styleEl = document.createElement('style');
+    styleEl.textContent = TOGGLE_CSS;
+    document.head.appendChild(styleEl);
 
     ensureGear();
 
