@@ -434,7 +434,9 @@
         var target = parseInt(parts[0], 10) * 3600 + parseInt(parts[1], 10) * 60;
         var delta = target - tzNow(s.tz);
         if (delta <= -60) delta += 86400; // already passed today - schedule tomorrow
-        return now + Math.max(delta, 0) * 1000;
+        // snap to the minute boundary - the returned timestamp is used as a
+        // stable dedupe key for warnings/fires and must not drift between calls
+        return Math.round((now + Math.max(delta, 0) * 1000) / 60000) * 60000;
     }
 
     function checkSchedule() {
@@ -457,6 +459,7 @@
         }
 
         if (now < next || s.lastFired === next) return;
+        if (now - s.lastFired < 60000) return; // hard guard: never fire twice in a minute
         s.lastFired = next;
         if (s.mode === 'interval') s.anchor = next; // next cycle counts from this restart
         saveSched(s);
