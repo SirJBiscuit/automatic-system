@@ -32,6 +32,8 @@
         showSchedRow: true,
         optVisible: true,
         optPosition: 'bl',
+        milestones: true,
+        resAlert: true,
         tab: 'players',      // players | activity | cmds | admin
         collapse: {},        // {sectionKey: true} collapsed sections
         width: 260
@@ -114,6 +116,8 @@
     var optFlash = null;        // 'ok' | 'fail' | null
     var tpsResult = null;       // {text, ts} last captured TPS line
     var tpsPending = false;     // waiting for a tps output line
+    var resStreak = 0;          // consecutive polls over the alert threshold
+    var lastResAlert = 0;       // last resource alert timestamp (5min cooldown)
     var cmdHistory = [];
     var histIdx = -1;
     var audioCtx = null;
@@ -298,9 +302,9 @@
 
     // ---------- console commands via the panel's own client API ----------
 
-    function sendCommand(cmd, cb) {
+    function sendCommand(cmd, cb, sid) {
         var xsrf = (document.cookie.match(/XSRF-TOKEN=([^;]+)/) || [])[1];
-        fetch('/api/client/servers/' + serverId + '/command', {
+        fetch('/api/client/servers/' + (sid || serverId) + '/command', {
             method: 'POST',
             credentials: 'same-origin',
             headers: {
@@ -352,9 +356,9 @@
         });
     }
 
-    function sendPower(signal, cb) {
+    function sendPower(signal, cb, sid) {
         var xsrf = (document.cookie.match(/XSRF-TOKEN=([^;]+)/) || [])[1];
-        fetch('/api/client/servers/' + serverId + '/power', {
+        fetch('/api/client/servers/' + (sid || serverId) + '/power', {
             method: 'POST',
             credentials: 'same-origin',
             headers: {
@@ -953,6 +957,33 @@
                     html += sectHead('mods', 'MODS', d.mods.length) + sectBody('mods', modInner);
                 }
 
+                // Activity heatmap: weekday x hour presence grid from history
+                if (d && d.heatmap) {
+                    var hm = d.heatmap;
+                    var hmMax = 0;
+                    for (var r = 0; r < 7; r++) {
+                        for (var col = 0; col < 24; col++) { if (hm[r][col] > hmMax) hmMax = hm[r][col]; }
+                    }
+                    if (hmMax > 0) {
+                        var days = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
+                        var hmHtml = '<div style="padding:2px 10px 6px;">';
+                        for (var hr = 0; hr < 7; hr++) {
+                            hmHtml += '<div style="display:flex;gap:1px;align-items:center;margin-bottom:1px;">' +
+                                '<span style="width:9px;font-size:7px;color:#4b5563;">' + days[hr] + '</span>';
+                            for (var hc = 0; hc < 24; hc++) {
+                                var hv = hm[hr][hc];
+                                hmHtml += '<div title="' + days[hr] + ' ' + hc + ':00 - ' + hv + ' session-hrs" ' +
+                                    'style="width:7px;height:7px;border-radius:1px;background:rgba(59,130,246,' +
+                                    (hv ? (0.12 + 0.85 * hv / hmMax).toFixed(2) : '0.06') + ');"></div>';
+                            }
+                            hmHtml += '</div>';
+                        }
+                        hmHtml += '<div style="display:flex;justify-content:space-between;font-size:7px;' +
+                            'color:#4b5563;padding:2px 0 0 10px;"><span>0:00</span><span>12:00</span><span>23:00</span></div></div>';
+                        html += sectHead('heat', 'ACTIVITY MAP') + sectBody('heat', hmHtml);
+                    }
+                }
+
             } else if (settings.tab === 'activity') {
 
                 var chatInner = '';
@@ -1123,6 +1154,19 @@
                     } else {
                         netInner = '<div style="padding:8px 12px;color:#6b7280;font-size:10px;">Loading servers...</div>';
                     }
+                    netInner += '<div style="padding:6px 10px;border-top:1px solid rgba(255,255,255,0.06);' +
+                        'margin-top:4px;">' +
+                        '<div style="display:flex;gap:5px;margin-bottom:5px;">' +
+                        '<input id="pw-bcast" type="text" placeholder="Command to ALL servers..." ' +
+                        'style="flex:1;min-width:0;background:#1f2937;border:1px solid rgba(255,255,255,0.15);' +
+                        'border-radius:5px;padding:4px 7px;color:#e5e7eb;font-size:10px;">' +
+                        '<button type="button" data-act="bcast" style="flex-shrink:0;font-size:9px;' +
+                        'font-weight:700;padding:4px 8px;border-radius:5px;border:none;cursor:pointer;' +
+                        'color:#fff;background:#2563eb;">ALL</button></div>' +
+                        '<button type="button" data-act="panic" style="width:100%;font-size:9px;font-weight:700;' +
+                        'padding:4px;border-radius:5px;cursor:pointer;color:#fca5a5;' +
+                        'background:rgba(220,38,38,0.12);border:1px solid rgba(239,68,68,0.4);">' +
+                        'PANIC - warn + save + stop all servers</button></div>';
                     html += sectHead('net', 'NETWORK', serverList ? serverList.length - 1 : null) +
                         sectBody('net', netInner);
                 }
@@ -1200,9 +1244,10 @@
                         runCommand({ label: c.label, cmd: c.cmd, needs: c.needs, confirm: c.confirm, player: name });
                     }
                 } else if (act === 'confirm-yes') {
-                    var cmd = confirmState && confirmState.cmd;
+                    var cfm = confirmState;
                     confirmState = null;
-                    if (cmd) execCmd(cmd);
+                    if (cfm && cfm.run) cfm.run();
+                    else if (cfm && cfm.cmd) execCmd(cfm.cmd);
                     renderPill();
                 } else if (act === 'confirm-no') {
                     confirmState = null;
@@ -1219,6 +1264,40 @@
                     renderPill();
                 } else if (act === 'goto') {
                     window.location.href = '/server/' + this.getAttribute('data-srv');
+                } else if (act === 'bcast') {
+                    var bIn = w.querySelector('#pw-bcast');
+                    var bText = bIn && bIn.value.trim();
+                    if (!bText || !serverList) return;
+                    var bCmd = bText.charAt(0) === '/' ? bText.substring(1) : 'say ' + bText;
+                    confirmState = {
+                        cmd: bCmd,
+                        label: 'to ' + (serverList.length - 1) + ' other servers',
+                        run: function () {
+                            serverList.forEach(function (srv) {
+                                if (srv.id !== serverId) sendCommand(bCmd, null, srv.id);
+                            });
+                            sendFlash = 'ok';
+                            renderPill();
+                        }
+                    };
+                    renderPill();
+                } else if (act === 'panic') {
+                    confirmState = {
+                        cmd: 'warn + save + STOP on all servers',
+                        label: 'PANIC',
+                        run: function () {
+                            (serverList || []).forEach(function (srv) {
+                                sendCommand('say Server shutting down!', null, srv.id);
+                                sendCommand('save-all', null, srv.id);
+                            });
+                            setTimeout(function () {
+                                (serverList || []).forEach(function (srv) {
+                                    sendPower('stop', null, srv.id);
+                                });
+                            }, 4000);
+                        }
+                    };
+                    renderPill();
                 } else if (act === 'sched-edit') {
                     schedEditing = !schedEditing;
                     renderPill();
@@ -1512,11 +1591,73 @@
         }).then(function (r) { return r.ok ? r.json() : null; })
             .then(function (d) {
                 if (d && d.attributes) optData = d.attributes;
+                checkResAlert();
                 renderOpt();
             }).catch(function () { /* keep last */ });
     }
 
+    function memPctNow() {
+        if (!optData || !optData.resources || optData.resources.memory_bytes == null || !serverList) {
+            return null;
+        }
+        for (var i = 0; i < serverList.length; i++) {
+            if (serverList[i].id === serverId && serverList[i].memMb) {
+                return Math.round(optData.resources.memory_bytes / (serverList[i].memMb * 1048576) * 100);
+            }
+        }
+        return null;
+    }
+
+    function checkResAlert() {
+        if (!settings.resAlert || !optData || !optData.resources) return;
+        var cpu = optData.resources.cpu_absolute || 0;
+        var mem = memPctNow();
+        resStreak = (cpu > 90 || (mem != null && mem > 90)) ? resStreak + 1 : 0;
+        if (resStreak >= 3 && Date.now() - lastResAlert > 300000) {
+            lastResAlert = Date.now();
+            tone(880, 0.25);
+            tone(880, 0.25, 0.35);
+            if (optPill) {
+                optPill.style.boxShadow = '0 0 14px rgba(239,68,68,0.8)';
+                setTimeout(function () {
+                    if (optPill) optPill.style.boxShadow = '0 4px 12px rgba(0,0,0,0.4)';
+                }, 1500);
+            }
+        }
+    }
+
     // ---------- polling ----------
+
+    var MILE_JOINS = [1, 10, 25, 50, 100, 250, 500];
+    var MILE_HOURS = [10, 25, 50, 100, 250, 500];
+
+    function checkMilestones(d) {
+        if (!settings.milestones || !d || d.status !== 'online' || !d.stats) return;
+        var fired;
+        try { fired = JSON.parse(localStorage.getItem('pw_mile_' + serverId) || '{}'); } catch { fired = {}; }
+        var changed = false;
+        (d.players || []).forEach(function (name) {
+            var st = d.stats[name] || {};
+            var f = fired[name] || [];
+            if (MILE_JOINS.indexOf(st.joins) !== -1 && f.indexOf('j' + st.joins) === -1) {
+                f.push('j' + st.joins);
+                changed = true;
+                sendCommand('say ' + name + ' has joined ' + st.joins + ' times!');
+            }
+            for (var i = 0; i < MILE_HOURS.length; i++) {
+                var h = MILE_HOURS[i];
+                if (st.total_seconds >= h * 3600 && f.indexOf('h' + h) === -1) {
+                    f.push('h' + h);
+                    changed = true;
+                    sendCommand('say ' + name + ' has reached ' + h + ' hours of playtime!');
+                }
+            }
+            fired[name] = f;
+        });
+        if (changed) {
+            try { localStorage.setItem('pw_mile_' + serverId, JSON.stringify(fired)); } catch { /* full */ }
+        }
+    }
 
     function checkJoins(d) {
         if (!d || d.status !== 'online' || !d.players) { lastNames = []; return; }
@@ -1556,6 +1697,7 @@
                     checkJoins(d);
                     recordCount(d.status === 'online' ? d.online : 0);
                     updateTitle();
+                    checkMilestones(d);
                 }
                 renderPill();
             })
@@ -1707,10 +1849,12 @@
             settingRow('Show command bar', toggleHtml('pw-showcmds')) +
             settingRow('Show auto-restart', toggleHtml('pw-showsched')) +
             settingRow('Join/leave sounds', toggleHtml('pw-sound')) +
+            settingRow('Milestone broadcasts', toggleHtml('pw-milestones')) +
 
             '<div style="font-size:11px;font-weight:700;letter-spacing:1px;color:#9ca3af;padding:12px 0 2px;">OPTIMIZATION WIDGET</div>' +
 
             settingRow('Show widget', toggleHtml('pw-optvisible')) +
+            settingRow('Resource alerts (>90%)', toggleHtml('pw-resalert')) +
             settingRow('Position', '<div style="display:flex;gap:4px;">' + ['tl', 'tr', 'bl', 'br'].map(function (p) {
                 return '<button type="button" data-opos="' + p + '" class="pw-opos-btn" style="' +
                     'width:34px;height:30px;border-radius:6px;border:1px solid rgba(255,255,255,0.15);' +
@@ -1778,6 +1922,14 @@
             settings.showSchedRow = this.checked;
             applySettings();
         });
+        modal.querySelector('#pw-milestones').addEventListener('change', function () {
+            settings.milestones = this.checked;
+            applySettings();
+        });
+        modal.querySelector('#pw-resalert').addEventListener('change', function () {
+            settings.resAlert = this.checked;
+            applySettings();
+        });
         modal.querySelector('#pw-optvisible').addEventListener('change', function () {
             settings.optVisible = this.checked;
             if (this.checked && serverId) {
@@ -1826,6 +1978,8 @@
         modal.querySelector('#pw-showcmds').checked = settings.showCmds;
         modal.querySelector('#pw-showsched').checked = settings.showSchedRow;
         modal.querySelector('#pw-optvisible').checked = settings.optVisible;
+        modal.querySelector('#pw-milestones').checked = settings.milestones;
+        modal.querySelector('#pw-resalert').checked = settings.resAlert;
         modal.querySelectorAll('.pw-opos-btn').forEach(function (btn) {
             var active = btn.getAttribute('data-opos') === settings.optPosition;
             btn.style.background = active ? '#2563eb' : 'rgba(255,255,255,0.05)';
