@@ -296,10 +296,13 @@ def fetch_server_players(server_id):
 
     status = None
     last_err = None
+    ping_ms = None
     for ip, port in allocs:
         host = GAME_HOST_OVERRIDE or (ip if ip not in ('0.0.0.0', '::', '') else '127.0.0.1')
         try:
+            t0 = time.time()
             status = query_minecraft_status(host, port)
+            ping_ms = round((time.time() - t0) * 1000)
             break
         except Exception as e:
             last_err = e
@@ -309,18 +312,29 @@ def fetch_server_players(server_id):
 
     players = status.get('players', {})
     names = [p.get('name', '') for p in players.get('sample', []) if p.get('name')]
+    uuids = {p['name']: p.get('id') for p in players.get('sample', []) if p.get('name')}
     motd = status.get('description', '')
     if isinstance(motd, dict):
         motd = motd.get('text', '')
+
+    # Modlist - Forge servers advertise it in the ping response
+    mods = []
+    for m in (status.get('modinfo') or {}).get('modList', []) or []:
+        mods.append({'id': m.get('modid') or m.get('modId') or '?', 'version': m.get('version', '')})
+    for m in (status.get('forgeData') or {}).get('mods', []) or []:
+        mods.append({'id': m.get('modId', '?'), 'version': m.get('modmarker', '')})
 
     return {
         'status': 'online',
         'online': players.get('online', 0),
         'max': players.get('max', 0),
         'players': names,
+        'uuids': uuids,
         'names_limited': players.get('online', 0) > len(names),
         'version': status.get('version', {}).get('name', ''),
-        'motd': motd
+        'motd': motd,
+        'ping_ms': ping_ms,
+        'mods': mods
     }
 
 
@@ -420,6 +434,12 @@ def update_tracker(server_id, names):
                 })
                 changed = True
 
+        # co-play tracking: everyone online together right now
+        if len(names) >= 2:
+            for n in names:
+                stats.setdefault(n, {'joins': 0, 'total_seconds': 0, 'first_seen': now})
+                stats[n]['last_together'] = now
+
         if len(t['log']) > TRACK_LOG_MAX:
             t['log'] = t['log'][-TRACK_LOG_MAX:]
 
@@ -509,7 +529,8 @@ def players_data(server_id):
             'first_seen': st.get('first_seen'),
             'last_seen': last_seen.get(name),
             'total_seconds': st.get('total_seconds', 0) + (round(now - online_map[name]) if name in online_map else 0),
-            'today_seconds': today_secs.get(name, 0)
+            'today_seconds': today_secs.get(name, 0),
+            'last_together': st.get('last_together')
         }
         for name, st in raw_stats.items()
     }

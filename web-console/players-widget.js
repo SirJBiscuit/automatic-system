@@ -103,6 +103,7 @@
     var playersFilter = '';     // search text in the player history
     var unreadChat = 0;         // chat lines not yet viewed (activity tab badge)
     var tabFade = false;        // animate content on next render after tab switch
+    var baseTitle = null;       // page title before we prepend the player count
 
     // ---------- optimization widget state ----------
     var optPill = null;
@@ -682,6 +683,12 @@
             stat('Avg session', st.joins && st.total_seconds ? fmtDur(st.total_seconds / st.joins) : '—') +
             stat('Playtime today', st.today_seconds != null ? fmtDur(st.today_seconds) : '—') +
             stat('First seen', st.first_seen ? fmtAgo(st.first_seen) : '—') +
+            stat('Played together', st.last_together ? fmtAgo(st.last_together) : '—') +
+            (d.uuids && d.uuids[name]
+                ? '<div style="font-size:8px;color:#4b5563;padding-top:3px;font-family:monospace;' +
+                  'overflow:hidden;text-overflow:ellipsis;" title="' + esc(d.uuids[name]) + '">' +
+                  esc(d.uuids[name]) + '</div>'
+                : '') +
             sessionHistory(name) +
             '<div style="font-size:9px;color:#6b7280;margin:6px 0 2px;letter-spacing:0.5px;">NOTES</div>' +
             '<textarea data-note="' + safe + '" rows="2" placeholder="Private admin notes..." ' +
@@ -774,7 +781,8 @@
             cell('ONLINE', online ? d.online : 0, '#22c55e') +
             cell('PEAK', peak, '#60a5fa') +
             cell('TODAY', uniqueToday, '#f59e0b') +
-            cell('ALL-TIME', names.length, '#a78bfa') + '</div>';
+            cell('ALL-TIME', names.length, '#a78bfa') +
+            cell('PING', d.ping_ms != null ? d.ping_ms + 'ms' : '--', '#34d399') + '</div>';
     }
 
     function renderPill(force) {
@@ -876,7 +884,12 @@
                     rosterInner += '<div style="padding:8px 12px;color:#9ca3af;font-size:11px;">' +
                         'Server offline or not reachable</div>';
                 }
-                html += sectHead('cur', 'CURRENT', online ? d.online : 0) + sectBody('cur', rosterInner);
+                var copyBtn = (online && (d.players || []).length)
+                    ? '<button type="button" data-act="copynames" title="Copy player list" style="' +
+                      'font-size:8px;padding:0 5px;border-radius:3px;cursor:pointer;' +
+                      'border:1px solid rgba(255,255,255,0.15);background:none;color:#9ca3af;">COPY</button>'
+                    : '';
+                html += sectHead('cur', 'CURRENT', online ? d.online : 0, copyBtn) + sectBody('cur', rosterInner);
 
                 // Full player history
                 var allNames = (d && d.stats && settings.showHistory ? Object.keys(d.stats) : []);
@@ -928,6 +941,17 @@
                 }
                 html += sectHead('hist', 'PLAYERS', (d && d.stats ? Object.keys(d.stats).length : 0)) +
                     sectBody('hist', histInner);
+
+                // Mods (Forge servers report their modlist via SLP)
+                if (d && d.mods && d.mods.length) {
+                    var modInner = '';
+                    for (var mi = 0; mi < d.mods.length; mi++) {
+                        modInner += '<div style="display:flex;padding:1px 12px;font-size:10px;' +
+                            'color:#9ca3af;"><span>' + esc(d.mods[mi].id) + '</span>' +
+                            '<span style="margin-left:auto;color:#4b5563;">' + esc(d.mods[mi].version) + '</span></div>';
+                    }
+                    html += sectHead('mods', 'MODS', d.mods.length) + sectBody('mods', modInner);
+                }
 
             } else if (settings.tab === 'activity') {
 
@@ -1139,6 +1163,13 @@
 
                 if (act === 'refresh') {
                     poll();
+                } else if (act === 'copynames') {
+                    if (lastData && lastData.players && navigator.clipboard) {
+                        navigator.clipboard.writeText(lastData.players.join(', '));
+                        this.textContent = 'COPIED';
+                        var btn = this;
+                        setTimeout(function () { btn.textContent = 'COPY'; }, 1200);
+                    }
                 } else if (act === 'tab') {
                     settings.tab = this.getAttribute('data-tab');
                     if (settings.tab === 'activity') unreadChat = 0;
@@ -1505,6 +1536,14 @@
         lastNames = names;
     }
 
+    function updateTitle() {
+        if (!serverId) return;
+        if (!baseTitle) baseTitle = document.title;
+        document.title = (lastData && lastData.status === 'online' && lastData.online > 0)
+            ? '(' + lastData.online + ') ' + baseTitle
+            : baseTitle;
+    }
+
     function poll() {
         if (!serverId) return;
         checkSchedule();
@@ -1516,6 +1555,7 @@
                     lastData = d;
                     checkJoins(d);
                     recordCount(d.status === 'online' ? d.online : 0);
+                    updateTitle();
                 }
                 renderPill();
             })
@@ -1546,6 +1586,7 @@
         confirmState = null;
         schedEditing = false;
         chatLog = [];
+        if (baseTitle) { document.title = baseTitle; baseTitle = null; }
     }
 
     // ---------- settings gear + modal ----------
