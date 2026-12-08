@@ -32,6 +32,8 @@
         showSchedRow: true,
         optVisible: true,
         optPosition: 'bl',
+        tab: 'players',      // players | activity | cmds | admin
+        collapse: {},        // {sectionKey: true} collapsed sections
         width: 260
     };
 
@@ -99,6 +101,8 @@
     var quickOpen = false;      // quick-command grid open
     var playersSort = 'recent'; // recent | top
     var playersFilter = '';     // search text in the player history
+    var unreadChat = 0;         // chat lines not yet viewed (activity tab badge)
+    var tabFade = false;        // animate content on next render after tab switch
 
     // ---------- optimization widget state ----------
     var optPill = null;
@@ -269,7 +273,8 @@
                             if (chat && settings.showChat) {
                                 chatLog.push({ name: chat[1], text: chat[2], ts: Date.now() / 1000 });
                                 if (chatLog.length > 30) chatLog.shift();
-                                if (expanded) renderPill();
+                                if (expanded && settings.tab === 'activity') renderPill();
+                                else { unreadChat++; if (expanded) renderPill(); }
                             }
                         }
                     } else if (msg.event === 'token expiring' || msg.event === 'token expired') {
@@ -734,6 +739,44 @@
         return !!((pill && pill.contains(el)) || (optPill && optPill.contains(el)));
     }
 
+    function sectHead(key, title, count, rightHtml) {
+        var collapsed = settings.collapse[key];
+        return '<div data-act="sect" data-sect="' + key + '" style="display:flex;align-items:center;' +
+            'gap:6px;padding:5px 10px;cursor:pointer;border-top:1px solid rgba(255,255,255,0.08);">' +
+            '<span style="font-size:9px;font-weight:700;letter-spacing:1px;color:#6b7280;">' + title +
+            (count != null ? ' <span style="color:#3b82f6;">' + count + '</span>' : '') + '</span>' +
+            (rightHtml || '') +
+            '<span style="margin-left:auto;color:#4b5563;font-size:9px;transition:transform .2s ease;' +
+            'transform:rotate(' + (collapsed ? '-90deg' : '0deg') + ');">\u25BE</span></div>';
+    }
+
+    function sectBody(key, inner) {
+        var collapsed = settings.collapse[key];
+        return '<div class="pw-sect-body" style="max-height:' + (collapsed ? '0' : '900px') + ';' +
+            'opacity:' + (collapsed ? '0' : '1') + ';">' + (collapsed ? '' : inner) + '</div>';
+    }
+
+    function statsStrip(d, online) {
+        var st = (d && d.stats) || {};
+        var names = Object.keys(st);
+        var peak = 0;
+        for (var i = 0; i < countHist.length; i++) { if (countHist[i].v > peak) peak = countHist[i].v; }
+        var t0 = new Date(); t0.setHours(0, 0, 0, 0);
+        var todaySec = t0.getTime() / 1000;
+        var uniqueToday = names.filter(function (n) { return (st[n].last_seen || 0) >= todaySec; }).length;
+        var cell = function (label, val, color) {
+            return '<div style="flex:1;text-align:center;background:rgba(255,255,255,0.04);' +
+                'border-radius:6px;padding:4px 2px;">' +
+                '<div style="font-size:12px;font-weight:700;color:' + (color || '#e5e7eb') + ';">' + val + '</div>' +
+                '<div style="font-size:8px;color:#6b7280;letter-spacing:0.5px;">' + label + '</div></div>';
+        };
+        return '<div class="pw-no-toggle" style="display:flex;gap:5px;padding:6px 10px;">' +
+            cell('ONLINE', online ? d.online : 0, '#22c55e') +
+            cell('PEAK', peak, '#60a5fa') +
+            cell('TODAY', uniqueToday, '#f59e0b') +
+            cell('ALL-TIME', names.length, '#a78bfa') + '</div>';
+    }
+
     function renderPill(force) {
         if (!serverId || (!force && uiBusy())) return;
         var w = ensurePill();
@@ -754,29 +797,13 @@
             'color:#9ca3af;cursor:pointer;font-size:13px;padding:0;line-height:1;">\u21BB</button>' +
             '<span style="margin-left:auto;font-weight:700;">' +
             (online ? d.online + ' / ' + d.max : (notMc ? 'N/A' : '--')) + '</span>' +
-            '<span style="color:#9ca3af;font-size:10px;">' + (expanded ? '\u25B2' : '\u25BC') + '</span></div>';
+            '<span style="color:#9ca3af;font-size:10px;transition:transform .2s ease;display:inline-block;' +
+            'transform:rotate(' + (expanded ? '180deg' : '0deg') + ');">\u25BC</span></div>';
 
         if (expanded) {
-            if (notMc) {
-                html += '<div class="pw-no-toggle" style="padding:8px 12px;color:#9ca3af;font-size:11px;' +
-                    'border-top:1px solid rgba(255,255,255,0.08);">Player tracking unavailable - ' +
-                    'not detected as a Minecraft server</div>';
-            } else {
-            if (online && d.motd) {
-                html += '<div style="padding:2px 12px 5px;color:#6b7280;font-size:10px;' +
-                    'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' +
-                    esc(d.motd) + '">' + esc(d.motd) +
-                    (d.version ? ' \u00B7 ' + esc(d.version) : '') + '</div>';
-            }
-
-            var spark = settings.showSpark ? sparklineSvg() : '';
-            if (spark) {
-                html += '<div class="pw-no-toggle" style="padding:0 10px 4px;opacity:0.9;">' + spark + '</div>';
-            }
-
-            // Confirm dialog for destructive commands
+            // Confirm dialog - visible on every tab
             if (confirmState) {
-                html += '<div class="pw-no-toggle" style="margin:0 10px 6px;padding:8px 10px;' +
+                html += '<div class="pw-no-toggle pw-fadein" style="margin:6px 10px 0;padding:8px 10px;' +
                     'background:rgba(220,38,38,0.12);border:1px solid rgba(239,68,68,0.4);' +
                     'border-radius:8px;font-size:11px;">' +
                     '<div style="margin-bottom:6px;color:#fca5a5;">Run <b>' + esc(confirmState.cmd) +
@@ -790,255 +817,300 @@
                     'font-weight:700;">Confirm</button></div></div>';
             }
 
-            if (online) {
-                html += '<div style="border-top:1px solid rgba(255,255,255,0.08);max-height:' +
-                    (isMobile() ? '150px' : '200px') + ';overflow-y:auto;padding:6px 0;" class="pw-no-toggle">';
-                var details = d.player_details || [];
-                if (details.length) {
-                    for (var i = 0; i < details.length; i++) html += playerRow(details[i]);
-                    if (d.names_limited) {
-                        html += '<div style="padding:4px 12px;color:#9ca3af;font-size:11px;">+ more (names hidden by server)</div>';
+            // Tab bar
+            var tabs = [['players', 'PLAYERS'], ['activity', 'ACTIVITY'], ['cmds', 'CMDS'], ['admin', 'ADMIN']];
+            html += '<div class="pw-no-toggle" style="display:flex;border-top:1px solid rgba(255,255,255,0.08);' +
+                'margin-top:2px;">' + tabs.map(function (t) {
+                    var on = settings.tab === t[0];
+                    var badge = (t[0] === 'activity' && unreadChat)
+                        ? '<span style="background:#ef4444;color:#fff;border-radius:6px;padding:0 4px;' +
+                          'font-size:8px;margin-left:3px;">' + unreadChat + '</span>' : '';
+                    return '<button type="button" data-act="tab" data-tab="' + t[0] + '" style="flex:1;' +
+                        'background:' + (on ? 'rgba(37,99,235,0.18)' : 'none') + ';border:none;' +
+                        'border-bottom:2px solid ' + (on ? '#3b82f6' : 'transparent') + ';' +
+                        'color:' + (on ? '#93c5fd' : '#6b7280') + ';padding:6px 2px;font-size:9px;' +
+                        'font-weight:700;letter-spacing:0.5px;cursor:pointer;transition:all .15s ease;">' +
+                        t[1] + badge + '</button>';
+                }).join('') + '</div>';
+
+            // Single scroll container for the whole tab
+            html += '<div class="pw-scroll' + (tabFade ? ' pw-fadein' : '') + '" style="max-height:' +
+                (isMobile() ? '52vh' : '60vh') + ';overflow-y:auto;overflow-x:hidden;">';
+            tabFade = false;
+
+            var mcTab = settings.tab === 'players' || settings.tab === 'activity';
+            if (notMc && mcTab) {
+                html += '<div style="padding:10px 12px;color:#9ca3af;font-size:11px;">' +
+                    'Player tracking unavailable - not detected as a Minecraft server</div>';
+            } else if (settings.tab === 'players') {
+
+                if (online && d.motd) {
+                    html += '<div style="padding:4px 12px 2px;color:#6b7280;font-size:10px;' +
+                        'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' +
+                        esc(d.motd) + '">' + esc(d.motd) +
+                        (d.version ? ' \u00B7 ' + esc(d.version) : '') + '</div>';
+                }
+
+                if (d && d.stats) html += statsStrip(d, online);
+
+                var spark = settings.showSpark ? sparklineSvg() : '';
+                if (spark) {
+                    html += '<div class="pw-no-toggle" style="padding:0 10px 4px;opacity:0.9;">' + spark + '</div>';
+                }
+
+                // CURRENT roster
+                var rosterInner = '';
+                if (online) {
+                    var details = d.player_details || [];
+                    if (details.length) {
+                        for (var i = 0; i < details.length; i++) rosterInner += playerRow(details[i]);
+                        if (d.names_limited) {
+                            rosterInner += '<div style="padding:4px 12px;color:#9ca3af;font-size:11px;">+ more (names hidden by server)</div>';
+                        }
+                    } else {
+                        rosterInner += '<div style="padding:6px 12px;color:#9ca3af;">' +
+                            (d.online > 0 ? d.online + ' online (names hidden by server)' : 'No players online') +
+                            '</div>';
                     }
                 } else {
-                    html += '<div style="padding:6px 12px;color:#9ca3af;">' +
-                        (d.online > 0 ? d.online + ' online (names hidden by server)' : 'No players online') +
-                        '</div>';
+                    rosterInner += '<div style="padding:8px 12px;color:#9ca3af;font-size:11px;">' +
+                        'Server offline or not reachable</div>';
                 }
-                html += '</div>';
-            } else {
-                html += '<div class="pw-no-toggle" style="padding:8px 12px;color:#9ca3af;font-size:11px;' +
-                    'border-top:1px solid rgba(255,255,255,0.08);">Server offline or not reachable</div>';
-            }
+                html += sectHead('cur', 'CURRENT', online ? d.online : 0) + sectBody('cur', rosterInner);
 
-            // All players ever seen on the server (cards work for these too)
-            var allNames = (d && d.stats && settings.showHistory ? Object.keys(d.stats) : []);
-            if (playersFilter) {
-                var flt = playersFilter.toLowerCase();
-                allNames = allNames.filter(function (n) { return n.toLowerCase().indexOf(flt) !== -1; });
-            }
-            allNames.sort(playersSort === 'top'
-                ? function (a, b) { return (d.stats[b].total_seconds || 0) - (d.stats[a].total_seconds || 0); }
-                : function (a, b) { return (d.stats[b].last_seen || 0) - (d.stats[a].last_seen || 0); });
-            var onlineOnly = allNames.filter(function (n) {
-                return !d.players || d.players.indexOf(n) === -1;
-            });
-            if (d && onlineOnly.length) {
-                var chip = function (mode, label) {
-                    var on = playersSort === mode;
-                    return '<button type="button" data-act="psort" data-mode="' + mode + '" style="' +
-                        'font-size:8px;padding:0 5px;border-radius:3px;cursor:pointer;border:1px solid ' +
-                        (on ? '#2563eb;background:#2563eb;color:#fff;' : 'rgba(255,255,255,0.15);background:none;color:#9ca3af;') +
-                        '">' + label + '</button>';
-                };
-                html += '<div class="pw-no-toggle" style="border-top:1px solid rgba(255,255,255,0.08);' +
-                    'padding:5px 0 3px;"><div style="display:flex;align-items:center;gap:5px;' +
-                    'padding:0 10px 3px;"><span style="font-size:9px;font-weight:700;letter-spacing:1px;' +
-                    'color:#6b7280;">PLAYERS (' + (d.stats ? Object.keys(d.stats).length : 0) + ')</span>' +
-                    '<span style="margin-left:auto;display:flex;gap:3px;">' +
-                    chip('recent', 'RECENT') + chip('top', 'TOP') + '</span></div>' +
-                    (Object.keys(d.stats).length > 8
-                        ? '<input id="pw-pfilter" type="text" placeholder="Search players..." value="' +
-                          esc(playersFilter) + '" style="width:calc(100% - 20px);box-sizing:border-box;' +
-                          'margin:0 10px 4px;background:#1f2937;color:#e5e7eb;font-size:10px;' +
-                          'border:1px solid rgba(255,255,255,0.15);border-radius:5px;padding:3px 7px;">'
-                        : '') +
-                    '<div style="max-height:' + (isMobile() ? '100px' : '140px') + ';overflow-y:auto;">';
-                for (var on = 0; on < onlineOnly.length; on++) {
-                    var oname = esc(onlineOnly[on]);
-                    var ost = d.stats[onlineOnly[on]];
-                    html += '<div style="display:flex;align-items:center;gap:6px;padding:2px 10px;' +
-                        'font-size:11px;">' +
-                        '<span data-act="card" data-name="' + oname + '" title="Player card" ' +
-                        'style="color:#9ca3af;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' +
-                        'cursor:pointer;">' + oname + '</span>' +
-                        '<span style="background:rgba(107,114,128,0.2);color:#9ca3af;border-radius:3px;' +
-                        'padding:0 4px;font-size:8px;font-weight:700;flex-shrink:0;">OFFLINE</span>' +
-                        '<span style="margin-left:auto;color:#4b5563;font-size:10px;flex-shrink:0;" ' +
-                        'title="Last seen ' + fmtDate(ost.last_seen || 0) + ' \u00B7 ' + fmtDur(ost.total_seconds || 0) +
-                        ' total">' + (playersSort === 'top' ? fmtDur(ost.total_seconds || 0) : fmtAgo(ost.last_seen || 0)) +
-                        '</span></div>';
-                    if (openCard === onlineOnly[on]) html += playerCard(onlineOnly[on]);
+                // Full player history
+                var allNames = (d && d.stats && settings.showHistory ? Object.keys(d.stats) : []);
+                if (playersFilter) {
+                    var flt = playersFilter.toLowerCase();
+                    allNames = allNames.filter(function (n) { return n.toLowerCase().indexOf(flt) !== -1; });
                 }
-                html += '</div></div>';
-            }
-
-            if (settings.showChat && chatLog.length) {
-                html += '<div class="pw-no-toggle" style="border-top:1px solid rgba(255,255,255,0.08);' +
-                    'padding:6px 0 4px;"><div style="padding:0 10px 3px;font-size:10px;font-weight:700;' +
-                    'letter-spacing:1px;color:#6b7280;">CHAT</div>' +
-                    '<div id="pw-chat" style="max-height:' + (isMobile() ? '90px' : '120px') + ';overflow-y:auto;">';
-                for (var c = 0; c < chatLog.length; c++) {
-                    var msg = chatLog[c];
-                    html += '<div style="padding:2px 10px;font-size:11px;color:#d1d5db;line-height:1.4;' +
-                        'overflow-wrap:anywhere;" title="' + fmtClock(msg.ts) + '">' +
-                        '<span style="color:#93c5fd;font-weight:600;">' + esc(msg.name) + '</span>' +
-                        '<span style="color:#6b7280;">: </span>' + esc(msg.text) + '</div>';
-                }
-                html += '</div></div>';
-            }
-
-            if (settings.showLog && d && d.log && d.log.length) {
-                html += '<div class="pw-no-toggle" style="border-top:1px solid rgba(255,255,255,0.08);' +
-                    'padding:6px 0 4px;"><div style="padding:0 10px 3px;font-size:10px;font-weight:700;' +
-                    'letter-spacing:1px;color:#6b7280;">RECENT</div>' +
-                    '<div style="max-height:' + (isMobile() ? '90px' : '120px') + ';overflow-y:auto;">';
-                var log = d.log.slice().reverse();
-                for (var j = 0; j < log.length; j++) html += logRow(log[j], d.players);
-                html += '</div></div>';
-            }
-            }
-
-            if (settings.showServers && serverList && serverList.length > 1) {
-                html += '<div class="pw-no-toggle" style="border-top:1px solid rgba(255,255,255,0.08);' +
-                    'padding:6px 0 4px;"><div style="padding:0 10px 3px;font-size:10px;font-weight:700;' +
-                    'letter-spacing:1px;color:#6b7280;">NETWORK</div>' +
-                    '<div style="max-height:100px;overflow-y:auto;">';
-                for (var si = 0; si < serverList.length; si++) {
-                    var srv = serverList[si];
-                    if (srv.id === serverId) continue;
-                    var sd = serverCounts[srv.id];
-                    var sOnline = sd && sd.status === 'online';
-                    html += '<div data-act="goto" data-srv="' + srv.id + '" title="Open server" ' +
-                        'style="display:flex;align-items:center;gap:6px;padding:3px 10px;font-size:11px;' +
-                        'cursor:pointer;" onmouseover="this.style.background=\'rgba(255,255,255,0.05)\'" ' +
-                        'onmouseout="this.style.background=\'none\'">' +
-                        '<span style="width:6px;height:6px;border-radius:50%;flex-shrink:0;background:' +
-                        (sOnline ? '#22c55e' : '#4b5563') + ';"></span>' +
-                        '<span style="color:#d1d5db;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' +
-                        esc(srv.name) + '</span>' +
-                        '<span style="margin-left:auto;color:#6b7280;flex-shrink:0;">' +
-                        (sOnline ? sd.online + '/' + sd.max : 'off') + '</span></div>';
-                }
-                html += '</div></div>';
-            }
-
-            // Scheduled auto-restart
-            var sched = settings.showSchedRow ? loadSched() : null;
-            if (sched) {
-            var schedDesc = sched.enabled
-                ? 'next in ' + fmtDur((nextRestartTs(sched) - Date.now()) / 1000)
-                : 'off';
-            html += '<div class="pw-no-toggle" style="border-top:1px solid rgba(255,255,255,0.08);' +
-                'padding:5px 10px;font-size:10px;color:#6b7280;display:flex;align-items:center;gap:6px;">' +
-                '<span title="Scheduled restart - fires while this panel tab is open">AUTO-RESTART</span>' +
-                '<span style="color:' + (sched.enabled ? '#22c55e' : '#6b7280') + ';">' + schedDesc + '</span>' +
-                '<button type="button" data-act="sched-edit" style="margin-left:auto;background:none;' +
-                'border:1px solid rgba(255,255,255,0.15);color:#9ca3af;border-radius:4px;padding:1px 6px;' +
-                'cursor:pointer;font-size:10px;">' + (schedEditing ? 'CLOSE' : 'EDIT') + '</button>' +
-                '<label class="pw-toggle pw-toggle-sm" title="Enable schedule">' +
-                '<input type="checkbox" data-act="sched-toggle"' + (sched.enabled ? ' checked' : '') + '>' +
-                '<span class="pw-track"><span class="pw-knob"></span></span></label>' +
-                '</div>';
-
-            if (schedEditing) {
-                html += '<div class="pw-no-toggle" style="margin:0 10px 6px;padding:8px;background:#0b1220;' +
-                    'border:1px solid rgba(255,255,255,0.1);border-radius:8px;font-size:10px;color:#d1d5db;">' +
-                    '<div style="display:flex;align-items:center;gap:6px;margin-bottom:6px;">' +
-                    '<select id="pw-sched-mode" style="background:#1f2937;color:#e5e7eb;border:1px solid ' +
-                    'rgba(255,255,255,0.15);border-radius:4px;padding:2px 4px;font-size:10px;">' +
-                    '<option value="daily"' + (sched.mode === 'daily' ? ' selected' : '') + '>Daily at</option>' +
-                    '<option value="interval"' + (sched.mode === 'interval' ? ' selected' : '') + '>Every</option></select>' +
-                    (sched.mode === 'daily'
-                        ? (function () {
-                            var tParts = (sched.time || '04:00').split(':');
-                            var h24 = parseInt(tParts[0], 10);
-                            var ampm = h24 >= 12 ? 'PM' : 'AM';
-                            var h12 = h24 % 12 || 12;
-                            var selStyle = 'background:#1f2937;color:#e5e7eb;border:1px solid ' +
-                                'rgba(255,255,255,0.15);border-radius:4px;padding:1px 3px;font-size:10px;';
-                            var hrs = '';
-                            for (var h = 1; h <= 12; h++) {
-                                hrs += '<option value="' + h + '"' + (h === h12 ? ' selected' : '') + '>' + h + '</option>';
-                            }
-                            var mins = '';
-                            var mvals = [0, 15, 30, 45];
-                            if (tParts[1] && mvals.indexOf(parseInt(tParts[1], 10)) === -1) {
-                                mvals.push(parseInt(tParts[1], 10));
-                                mvals.sort(function (a, b) { return a - b; });
-                            }
-                            var seen = {};
-                            for (var m = 0; m < mvals.length; m++) {
-                                var mm = String(mvals[m]).padStart(2, '0');
-                                if (seen[mm]) continue;
-                                seen[mm] = 1;
-                                mins += '<option value="' + mm + '"' + (mm === tParts[1] ? ' selected' : '') + '>' + mm + '</option>';
-                            }
-                            var tzs = SCHED_TZ.map(function (t) {
-                                return '<option value="' + t[0] + '"' + (t[0] === sched.tz ? ' selected' : '') +
-                                    '>' + t[1] + '</option>';
-                            }).join('');
-                            return '<select id="pw-sched-hour" style="' + selStyle + '">' + hrs + '</select>' +
-                                '<span style="color:#6b7280;">:</span>' +
-                                '<select id="pw-sched-min" style="' + selStyle + '">' + mins + '</select>' +
-                                '<select id="pw-sched-ampm" style="' + selStyle + '">' +
-                                '<option' + (ampm === 'AM' ? ' selected' : '') + '>AM</option>' +
-                                '<option' + (ampm === 'PM' ? ' selected' : '') + '>PM</option></select>' +
-                                '<select id="pw-sched-tz" style="' + selStyle + '" title="Timezone">' + tzs + '</select>';
-                        })()
-                        : '<input id="pw-sched-every" type="number" min="1" max="168" value="' + sched.every + '" ' +
-                          'style="width:45px;background:#1f2937;color:#e5e7eb;border:1px solid ' +
-                          'rgba(255,255,255,0.15);border-radius:4px;padding:1px 4px;font-size:10px;"> hours') +
-                    '</div>' +
-                    '<div style="display:flex;align-items:center;gap:4px;margin-bottom:6px;">' +
-                    '<span style="color:#6b7280;">Warn:</span>' +
-                    [10, 5, 1].map(function (m) {
-                        var on = sched.warns.indexOf(m) !== -1;
-                        return '<button type="button" data-act="sched-warn" data-min="' + m + '" style="' +
-                            'font-size:9px;padding:1px 6px;border-radius:4px;cursor:pointer;border:1px solid ' +
+                allNames.sort(playersSort === 'top'
+                    ? function (a, b) { return (d.stats[b].total_seconds || 0) - (d.stats[a].total_seconds || 0); }
+                    : function (a, b) { return (d.stats[b].last_seen || 0) - (d.stats[a].last_seen || 0); });
+                var histInner = '';
+                if (allNames.length) {
+                    var chip = function (mode, label) {
+                        var on = playersSort === mode;
+                        return '<button type="button" data-act="psort" data-mode="' + mode + '" style="' +
+                            'font-size:8px;padding:0 5px;border-radius:3px;cursor:pointer;border:1px solid ' +
                             (on ? '#2563eb;background:#2563eb;color:#fff;' : 'rgba(255,255,255,0.15);background:none;color:#9ca3af;') +
-                            '">' + m + 'm</button>';
-                    }).join('') +
-                    '</div>' +
-                    '<label style="display:flex;align-items:center;gap:5px;margin-bottom:6px;cursor:pointer;">' +
-                    '<input id="pw-sched-skip" type="checkbox"' + (sched.skipOnline ? ' checked' : '') + '>' +
-                    'Skip while players are online</label>' +
-                    '<button type="button" data-act="sched-save" style="width:100%;background:#2563eb;' +
-                    'border:none;color:#fff;border-radius:5px;padding:4px;cursor:pointer;font-size:10px;' +
-                    'font-weight:700;">SAVE SCHEDULE</button></div>';
-            }
+                            '">' + label + '</button>';
+                    };
+                    histInner += '<div style="display:flex;align-items:center;gap:5px;padding:2px 10px 4px;">' +
+                        '<span style="display:flex;gap:3px;">' + chip('recent', 'RECENT') + chip('top', 'TOP') + '</span>' +
+                        (Object.keys(d.stats).length > 8
+                            ? '<input id="pw-pfilter" type="text" placeholder="Search..." value="' +
+                              esc(playersFilter) + '" style="flex:1;min-width:0;background:#1f2937;' +
+                              'color:#e5e7eb;font-size:10px;border:1px solid rgba(255,255,255,0.15);' +
+                              'border-radius:5px;padding:3px 7px;">'
+                            : '') + '</div>';
+                    var onlineSet = d.players || [];
+                    for (var on = 0; on < allNames.length; on++) {
+                        var oname = esc(allNames[on]);
+                        var ost = d.stats[allNames[on]];
+                        var isOn = onlineSet.indexOf(allNames[on]) !== -1;
+                        histInner += '<div class="pw-rowh" style="display:flex;align-items:center;gap:6px;' +
+                            'padding:2px 10px;font-size:11px;border-radius:4px;">' +
+                            '<span style="width:6px;height:6px;border-radius:50%;flex-shrink:0;background:' +
+                            (isOn ? '#22c55e;box-shadow:0 0 4px #22c55e;' : '#4b5563') + ';"></span>' +
+                            '<span data-act="card" data-name="' + oname + '" title="Player card" ' +
+                            'style="color:' + (isOn ? '#e5e7eb' : '#9ca3af') + ';overflow:hidden;' +
+                            'text-overflow:ellipsis;white-space:nowrap;cursor:pointer;">' + oname + '</span>' +
+                            '<span style="margin-left:auto;color:#4b5563;font-size:10px;flex-shrink:0;" ' +
+                            'title="Last seen ' + fmtDate(ost.last_seen || 0) + ' \u00B7 ' + fmtDur(ost.total_seconds || 0) +
+                            ' total">' + (isOn ? 'online'
+                                : (playersSort === 'top' ? fmtDur(ost.total_seconds || 0) : fmtAgo(ost.last_seen || 0))) +
+                            '</span></div>';
+                        if (openCard === allNames[on]) histInner += playerCard(allNames[on]);
+                    }
+                } else {
+                    histInner += '<div style="padding:6px 12px;color:#6b7280;font-size:10px;">No players recorded yet</div>';
+                }
+                html += sectHead('hist', 'PLAYERS', (d && d.stats ? Object.keys(d.stats).length : 0)) +
+                    sectBody('hist', histInner);
+
+            } else if (settings.tab === 'activity') {
+
+                var chatInner = '';
+                if (chatLog.length) {
+                    for (var c = 0; c < chatLog.length; c++) {
+                        var msg = chatLog[c];
+                        chatInner += '<div style="padding:2px 12px;font-size:11px;color:#d1d5db;' +
+                            'line-height:1.4;overflow-wrap:anywhere;" title="' + fmtClock(msg.ts) + '">' +
+                            '<span style="color:#93c5fd;font-weight:600;">' + esc(msg.name) + '</span>' +
+                            '<span style="color:#6b7280;">: </span>' + esc(msg.text) + '</div>';
+                    }
+                } else {
+                    chatInner = '<div style="padding:8px 12px;color:#6b7280;font-size:10px;">' +
+                        'No chat captured yet - appears live as players talk</div>';
+                }
+                html += sectHead('chat', 'CHAT', chatLog.length || null) +
+                    sectBody('chat', '<div id="pw-chat">' + chatInner + '</div>');
+
+                var logInner = '';
+                var log = (d && d.log ? d.log.slice().reverse() : []);
+                if (log.length) {
+                    for (var j = 0; j < log.length; j++) logInner += logRow(log[j], d.players);
+                } else {
+                    logInner = '<div style="padding:8px 12px;color:#6b7280;font-size:10px;">No join/leave events yet</div>';
+                }
+                html += sectHead('log', 'ACTIVITY LOG', log.length || null) + sectBody('log', logInner);
+
+            } else if (settings.tab === 'cmds') {
+
+                var modeLabel = inputMode ? inputMode.label + (inputMode.needs === 'target' ? ': target player' : '') : null;
+                html += '<div class="pw-no-toggle" style="padding:8px 10px;">' +
+                    '<div style="font-size:9px;font-weight:700;letter-spacing:1px;color:#6b7280;' +
+                    'margin-bottom:5px;">QUICK COMMANDS</div>' +
+                    '<div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;margin-bottom:8px;">' +
+                    SERVER_CMDS.map(function (c, i) {
+                        return '<button type="button" data-act="qcmd" data-idx="' + i + '" style="' +
+                            'font-size:10px;padding:5px 6px;border-radius:5px;cursor:pointer;text-align:left;' +
+                            'border:1px solid rgba(255,255,255,0.12);background:rgba(255,255,255,0.04);' +
+                            'color:#d1d5db;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' +
+                            'transition:background .12s ease;" title="' + esc(c.cmd) + '">' + esc(c.label) + '</button>';
+                    }).join('') + '</div>' +
+                    '<div style="font-size:9px;font-weight:700;letter-spacing:1px;color:#6b7280;' +
+                    'margin-bottom:4px;">CONSOLE</div>' +
+                    (modeLabel
+                        ? '<div style="display:flex;align-items:center;gap:5px;margin-bottom:4px;">' +
+                          '<span style="font-size:10px;color:#93c5fd;">' + esc(modeLabel) + '</span>' +
+                          '<button type="button" data-act="clearmode" style="margin-left:auto;background:none;' +
+                          'border:none;color:#9ca3af;cursor:pointer;font-size:11px;padding:0;">&times;</button></div>'
+                        : '') +
+                    '<div style="display:flex;gap:5px;">' +
+                    '<input id="pw-msg-input" type="text" placeholder="' +
+                    (inputMode ? (inputMode.needs === 'target' ? 'Player to teleport...' : 'Message text...') : 'Message or /command...') +
+                    '" style="flex:1;min-width:0;background:#1f2937;border:1px solid rgba(255,255,255,0.15);' +
+                    'border-radius:6px;padding:5px 8px;color:#e5e7eb;font-size:11px;">' +
+                    '<button type="button" data-act="sendmsg" style="flex-shrink:0;font-size:10px;font-weight:700;' +
+                    'padding:5px 10px;border-radius:6px;border:none;cursor:pointer;color:#fff;' +
+                    'background:' + (sendFlash === 'ok' ? '#16a34a' : sendFlash === 'fail' ? '#dc2626' : '#2563eb') + ';">' +
+                    (sendFlash === 'ok' ? 'SENT' : sendFlash === 'fail' ? 'FAIL' : 'SEND') + '</button></div>' +
+                    '<div style="font-size:9px;color:#4b5563;margin-top:5px;">Tip: \u2191/\u2193 recalls ' +
+                    'previous commands \u00B7 prefix / for raw commands</div></div>';
+
+            } else if (settings.tab === 'admin') {
+
+                var sched = settings.showSchedRow ? loadSched() : null;
+                if (sched) {
+                    var schedDesc = sched.enabled
+                        ? 'next in ' + fmtDur((nextRestartTs(sched) - Date.now()) / 1000)
+                        : 'off';
+                    html += '<div class="pw-no-toggle" style="' +
+                        'padding:6px 10px;font-size:10px;color:#6b7280;display:flex;align-items:center;gap:6px;">' +
+                        '<span title="Scheduled restart - fires while this panel tab is open">AUTO-RESTART</span>' +
+                        '<span style="color:' + (sched.enabled ? '#22c55e' : '#6b7280') + ';">' + schedDesc + '</span>' +
+                        '<button type="button" data-act="sched-edit" style="margin-left:auto;background:none;' +
+                        'border:1px solid rgba(255,255,255,0.15);color:#9ca3af;border-radius:4px;padding:1px 6px;' +
+                        'cursor:pointer;font-size:10px;">' + (schedEditing ? 'CLOSE' : 'EDIT') + '</button>' +
+                        '<label class="pw-toggle pw-toggle-sm" title="Enable schedule">' +
+                        '<input type="checkbox" data-act="sched-toggle"' + (sched.enabled ? ' checked' : '') + '>' +
+                        '<span class="pw-track"><span class="pw-knob"></span></span></label>' +
+                        '</div>';
+
+                    if (schedEditing) {
+                        html += '<div class="pw-no-toggle pw-fadein" style="margin:0 10px 6px;padding:8px;' +
+                            'background:#0b1220;border:1px solid rgba(255,255,255,0.1);border-radius:8px;' +
+                            'font-size:10px;color:#d1d5db;">' +
+                            '<div style="display:flex;align-items:center;gap:6px;margin-bottom:6px;">' +
+                            '<select id="pw-sched-mode" style="background:#1f2937;color:#e5e7eb;border:1px solid ' +
+                            'rgba(255,255,255,0.15);border-radius:4px;padding:2px 4px;font-size:10px;">' +
+                            '<option value="daily"' + (sched.mode === 'daily' ? ' selected' : '') + '>Daily at</option>' +
+                            '<option value="interval"' + (sched.mode === 'interval' ? ' selected' : '') + '>Every</option></select>' +
+                            (sched.mode === 'daily'
+                                ? (function () {
+                                    var tParts = (sched.time || '04:00').split(':');
+                                    var h24 = parseInt(tParts[0], 10);
+                                    var ampm = h24 >= 12 ? 'PM' : 'AM';
+                                    var h12 = h24 % 12 || 12;
+                                    var selStyle = 'background:#1f2937;color:#e5e7eb;border:1px solid ' +
+                                        'rgba(255,255,255,0.15);border-radius:4px;padding:1px 3px;font-size:10px;';
+                                    var hrs = '';
+                                    for (var h = 1; h <= 12; h++) {
+                                        hrs += '<option value="' + h + '"' + (h === h12 ? ' selected' : '') + '>' + h + '</option>';
+                                    }
+                                    var mins = '';
+                                    var mvals = [0, 15, 30, 45];
+                                    if (tParts[1] && mvals.indexOf(parseInt(tParts[1], 10)) === -1) {
+                                        mvals.push(parseInt(tParts[1], 10));
+                                        mvals.sort(function (a, b) { return a - b; });
+                                    }
+                                    var seen = {};
+                                    for (var m = 0; m < mvals.length; m++) {
+                                        var mm = String(mvals[m]).padStart(2, '0');
+                                        if (seen[mm]) continue;
+                                        seen[mm] = 1;
+                                        mins += '<option value="' + mm + '"' + (mm === tParts[1] ? ' selected' : '') + '>' + mm + '</option>';
+                                    }
+                                    var tzs = SCHED_TZ.map(function (t) {
+                                        return '<option value="' + t[0] + '"' + (t[0] === sched.tz ? ' selected' : '') +
+                                            '>' + t[1] + '</option>';
+                                    }).join('');
+                                    return '<select id="pw-sched-hour" style="' + selStyle + '">' + hrs + '</select>' +
+                                        '<span style="color:#6b7280;">:</span>' +
+                                        '<select id="pw-sched-min" style="' + selStyle + '">' + mins + '</select>' +
+                                        '<select id="pw-sched-ampm" style="' + selStyle + '">' +
+                                        '<option' + (ampm === 'AM' ? ' selected' : '') + '>AM</option>' +
+                                        '<option' + (ampm === 'PM' ? ' selected' : '') + '>PM</option></select>' +
+                                        '<select id="pw-sched-tz" style="' + selStyle + '" title="Timezone">' + tzs + '</select>';
+                                })()
+                                : '<input id="pw-sched-every" type="number" min="1" max="168" value="' + sched.every + '" ' +
+                                  'style="width:45px;background:#1f2937;color:#e5e7eb;border:1px solid ' +
+                                  'rgba(255,255,255,0.15);border-radius:4px;padding:1px 4px;font-size:10px;"> hours') +
+                            '</div>' +
+                            '<div style="display:flex;align-items:center;gap:4px;margin-bottom:6px;">' +
+                            '<span style="color:#6b7280;">Warn:</span>' +
+                            [10, 5, 1].map(function (m) {
+                                var wOn = sched.warns.indexOf(m) !== -1;
+                                return '<button type="button" data-act="sched-warn" data-min="' + m + '" style="' +
+                                    'font-size:9px;padding:1px 6px;border-radius:4px;cursor:pointer;border:1px solid ' +
+                                    (wOn ? '#2563eb;background:#2563eb;color:#fff;' : 'rgba(255,255,255,0.15);background:none;color:#9ca3af;') +
+                                    '">' + m + 'm</button>';
+                            }).join('') +
+                            '</div>' +
+                            '<label style="display:flex;align-items:center;gap:5px;margin-bottom:6px;cursor:pointer;">' +
+                            '<input id="pw-sched-skip" type="checkbox"' + (sched.skipOnline ? ' checked' : '') + '>' +
+                            'Skip while players are online</label>' +
+                            '<button type="button" data-act="sched-save" style="width:100%;background:#2563eb;' +
+                            'border:none;color:#fff;border-radius:5px;padding:4px;cursor:pointer;font-size:10px;' +
+                            'font-weight:700;">SAVE SCHEDULE</button></div>';
+                    }
+                }
+
+                if (settings.showServers) {
+                    var netInner = '';
+                    if (serverList && serverList.length > 1) {
+                        for (var si = 0; si < serverList.length; si++) {
+                            var srv = serverList[si];
+                            if (srv.id === serverId) continue;
+                            var sd = serverCounts[srv.id];
+                            var sOnline = sd && sd.status === 'online';
+                            netInner += '<div data-act="goto" data-srv="' + srv.id + '" title="Open server" ' +
+                                'class="pw-rowh" style="display:flex;align-items:center;gap:6px;' +
+                                'padding:4px 10px;font-size:11px;cursor:pointer;border-radius:4px;">' +
+                                '<span style="width:6px;height:6px;border-radius:50%;flex-shrink:0;background:' +
+                                (sOnline ? '#22c55e' : '#4b5563') + ';"></span>' +
+                                '<span style="color:#d1d5db;overflow:hidden;text-overflow:ellipsis;' +
+                                'white-space:nowrap;">' + esc(srv.name) + '</span>' +
+                                '<span style="margin-left:auto;color:#6b7280;flex-shrink:0;">' +
+                                (sOnline ? sd.online + '/' + sd.max : 'off') + '</span></div>';
+                        }
+                    } else {
+                        netInner = '<div style="padding:8px 12px;color:#6b7280;font-size:10px;">Loading servers...</div>';
+                    }
+                    html += sectHead('net', 'NETWORK', serverList ? serverList.length - 1 : null) +
+                        sectBody('net', netInner);
+                }
             }
 
-            // Command bar: quick-command grid + input
-            var modeLabel = inputMode ? inputMode.label + (inputMode.needs === 'target' ? ': target player' : '') : null;
-            if (settings.showCmds) {
-            html += '<div class="pw-no-toggle" style="border-top:1px solid rgba(255,255,255,0.08);padding:7px 10px;">' +
-                '<button type="button" data-act="quick-toggle" style="width:100%;margin-bottom:6px;' +
-                'background:' + (quickOpen ? '#1d4ed8' : 'rgba(255,255,255,0.06)') + ';color:#93c5fd;' +
-                'border:1px solid rgba(255,255,255,0.15);border-radius:6px;padding:4px 6px;font-size:10px;' +
-                'font-weight:700;cursor:pointer;letter-spacing:0.5px;">\u26A1 COMMANDS ' +
-                (quickOpen ? '\u25B4' : '\u25BE') + '</button>' +
-                (quickOpen
-                    ? '<div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;margin-bottom:6px;">' +
-                      SERVER_CMDS.map(function (c, i) {
-                          return '<button type="button" data-act="qcmd" data-idx="' + i + '" style="' +
-                              'font-size:10px;padding:4px 5px;border-radius:5px;cursor:pointer;text-align:left;' +
-                              'border:1px solid rgba(255,255,255,0.12);background:rgba(255,255,255,0.04);' +
-                              'color:#d1d5db;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" ' +
-                              'title="' + esc(c.cmd) + '">' + esc(c.label) + '</button>';
-                      }).join('') + '</div>'
-                    : '') +
-                (modeLabel
-                    ? '<div style="display:flex;align-items:center;gap:5px;margin-bottom:4px;">' +
-                      '<span style="font-size:10px;color:#93c5fd;">' + esc(modeLabel) + '</span>' +
-                      '<button type="button" data-act="clearmode" style="margin-left:auto;background:none;' +
-                      'border:none;color:#9ca3af;cursor:pointer;font-size:11px;padding:0;">&times;</button></div>'
-                    : '') +
-                '<div style="display:flex;gap:5px;">' +
-                '<input id="pw-msg-input" type="text" placeholder="' +
-                (inputMode ? (inputMode.needs === 'target' ? 'Player to teleport...' : 'Message text...') : 'Message or command...') +
-                '" style="flex:1;min-width:0;background:#1f2937;border:1px solid rgba(255,255,255,0.15);' +
-                'border-radius:6px;padding:4px 8px;color:#e5e7eb;font-size:11px;">' +
-                '<button type="button" data-act="sendmsg" style="flex-shrink:0;font-size:10px;font-weight:700;' +
-                'padding:4px 8px;border-radius:6px;border:none;cursor:pointer;color:#fff;' +
-                'background:' + (sendFlash === 'ok' ? '#16a34a' : sendFlash === 'fail' ? '#dc2626' : '#2563eb') + ';">' +
-                (sendFlash === 'ok' ? 'SENT' : sendFlash === 'fail' ? 'FAIL' : 'SEND') + '</button></div></div>';
-            }
+            html += '</div>'; // end scroll container
         }
 
         w.innerHTML = html;
         bindActions(w);
         var chatEl = w.querySelector('#pw-chat');
-        if (chatEl) chatEl.scrollTop = chatEl.scrollHeight;
+        if (chatEl) chatEl.parentElement.scrollTop = chatEl.parentElement.scrollHeight;
         w.querySelectorAll('[data-note]').forEach(function (ta) {
             ta.addEventListener('input', function () { setNote(this.getAttribute('data-note'), this.value); });
             ta.addEventListener('click', function (e) { e.stopPropagation(); });
@@ -1067,6 +1139,17 @@
 
                 if (act === 'refresh') {
                     poll();
+                } else if (act === 'tab') {
+                    settings.tab = this.getAttribute('data-tab');
+                    if (settings.tab === 'activity') unreadChat = 0;
+                    tabFade = true;
+                    saveSettings();
+                    renderPill();
+                } else if (act === 'sect') {
+                    var key = this.getAttribute('data-sect');
+                    settings.collapse[key] = !settings.collapse[key];
+                    saveSettings();
+                    renderPill();
                 } else if (act === 'menu') {
                     openMenu = openMenu === name ? null : name;
                     renderPill();
@@ -1513,7 +1596,15 @@
         '.pw-toggle:active .pw-knob{transform:scale(0.85);}' +
         '.pw-toggle-sm{width:30px;height:16px;}' +
         '.pw-toggle-sm .pw-knob{width:11px;height:11px;}' +
-        '.pw-toggle-sm input:checked + .pw-track .pw-knob{left:15px;}';
+        '.pw-toggle-sm input:checked + .pw-track .pw-knob{left:15px;}' +
+        '@keyframes pwFadeIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}' +
+        '.pw-fadein{animation:pwFadeIn .18s ease;}' +
+        '.pw-sect-body{transition:max-height .25s ease,opacity .2s ease;overflow:hidden;}' +
+        '.pw-rowh{transition:background .12s ease;}' +
+        '.pw-rowh:hover{background:rgba(255,255,255,0.05);}' +
+        '.pw-scroll::-webkit-scrollbar{width:5px;}' +
+        '.pw-scroll::-webkit-scrollbar-track{background:transparent;}' +
+        '.pw-scroll::-webkit-scrollbar-thumb{background:rgba(255,255,255,0.12);border-radius:3px;}';
 
     function toggleHtml(id) {
         return '<label class="pw-toggle"><input type="checkbox" id="' + id + '">' +
