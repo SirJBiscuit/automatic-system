@@ -625,8 +625,11 @@
             var ply = lastData.heatmap_players ? lastData.heatmap_players[r][c] : null;
             det.innerHTML = '<span style="color:#e5e7eb;font-weight:600;">' + days[r] + ' ' + c +
                 ':00–' + (c + 1) + ':00</span> \u00B7 <span style="color:#93c5fd;">' + fmtDur(secs) +
-                '</span> played' + (ply != null ? ' \u00B7 <span style="color:#a78bfa;">' + ply +
-                '</span> ' + (ply === 1 ? 'player' : 'players') : '');
+                '</span> played' + (ply && ply.length ? ' \u00B7 <span style="color:#a78bfa;">' + ply.length +
+                '</span> ' + (ply.length === 1 ? 'player' : 'players') : '');
+            var nm = pill.querySelector('#pw-hmnames');
+            if (nm) nm.textContent = ply && ply.length ?
+                ply.slice(0, 8).join(', ') + (ply.length > 8 ? ' +' + (ply.length - 8) + ' more' : '') : '';
         });
         document.body.appendChild(pill);
         initResize();
@@ -1019,13 +1022,18 @@
                         var selPlay = fmtDur(hm[sel.r][sel.c]);
                         var selPly = hmp ? hmp[sel.r][sel.c] : null;
                         var hmHtml = '<div style="padding:3px 10px 6px;">' +
-                            '<div id="pw-hmdetail" style="font-size:9px;color:#9ca3af;padding:0 0 5px;' +
+                            '<div id="pw-hmdetail" style="font-size:9px;color:#9ca3af;padding:0 0 2px;' +
                             'min-height:12px;letter-spacing:0.2px;">' +
                             '<span style="color:#e5e7eb;font-weight:600;">' + days[sel.r] + ' ' +
                             sel.c + ':00–' + (sel.c + 1) + ':00</span> · ' +
                             '<span style="color:#93c5fd;">' + selPlay + '</span> played' +
-                            (selPly != null ? ' · <span style="color:#a78bfa;">' + selPly + '</span> ' +
-                                (selPly === 1 ? 'player' : 'players') : '') + '</div>';
+                            (selPly && selPly.length ? ' · <span style="color:#a78bfa;">' + selPly.length + '</span> ' +
+                                (selPly.length === 1 ? 'player' : 'players') : '') + '</div>' +
+                            '<div id="pw-hmnames" style="font-size:8px;color:#a78bfa;padding:0 0 4px;' +
+                            'min-height:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' +
+                            (selPly && selPly.length ? esc(selPly.slice(0, 8).join(', ')) +
+                                (selPly.length > 8 ? ' +' + (selPly.length - 8) + ' more' : '') : '') +
+                            '</div>';
                         var busiestDay = dayTotals.indexOf(Math.max.apply(null, dayTotals));
                         for (var hr = 0; hr < 7; hr++) {
                             var isSelRow = sel.r === hr;
@@ -1039,7 +1047,7 @@
                                 var colr = hv ? (0.12 + 0.88 * pct).toFixed(2) : '0.06';
                                 hmHtml += '<div data-act="heatcell" data-r="' + hr + '" data-c="' + hc + '" ' +
                                     'title="' + days[hr] + ' ' + hc + ':00 - ' + fmtDur(hv) + ' played' +
-                                    (hmp ? ' · ' + hmp[hr][hc] + ' players' : '') + '" ' +
+                                    (hmp && hmp[hr][hc].length ? ' · ' + hmp[hr][hc].join(', ') : '') + '" ' +
                                     'style="flex:1;height:9px;border-radius:1px;cursor:pointer;' +
                                     'background:rgba(59,130,246,' + colr + ');' +
                                     (isSel ? 'outline:1px solid #93c5fd;box-shadow:0 0 4px rgba(147,197,253,0.7);'

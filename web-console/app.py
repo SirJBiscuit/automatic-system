@@ -543,7 +543,7 @@ def players_data(server_id):
             pgrid[lt.tm_wday][lt.tm_hour].add(name)
             cur = nxt
     data['heatmap'] = grid
-    data['heatmap_players'] = [[len(s) for s in row] for row in pgrid]
+    data['heatmap_players'] = [[sorted(s) for s in row] for row in pgrid]
 
     # Lifetime stats per player - active session counted into total_seconds
     data['stats'] = {
