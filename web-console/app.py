@@ -522,24 +522,28 @@ def players_data(server_id):
     for name, joined_at in online_map.items():
         today_secs[name] = today_secs.get(name, 0) + round(now - max(joined_at, day_start))
 
-    # Activity heatmap: session-hours per (weekday, hour) bucket, Mon=0
+    # Activity heatmap: play-seconds + distinct players per (weekday, hour), Mon=0
     grid = [[0] * 24 for _ in range(7)]
+    pgrid = [[set() for _ in range(24)] for _ in range(7)]
     sessions = []
     open_joins = {}
     for ev in t.get('log', []):
         if ev.get('event') == 'join' and ev.get('ts'):
             open_joins[ev['name']] = ev['ts']
         elif ev.get('event') == 'leave' and ev.get('name') in open_joins:
-            sessions.append((open_joins.pop(ev['name']), ev['ts']))
-    for jt in online_map.values():
-        sessions.append((jt, now))
-    for a, b in sessions:
+            sessions.append((open_joins.pop(ev['name']), ev['ts'], ev['name']))
+    for name, jt in online_map.items():
+        sessions.append((jt, now, name))
+    for a, b, name in sessions:
         cur = a
         while cur < b:
             lt = time.localtime(cur)
-            grid[lt.tm_wday][lt.tm_hour] += 1
-            cur = (cur // 3600 + 1) * 3600
+            nxt = (cur // 3600 + 1) * 3600
+            grid[lt.tm_wday][lt.tm_hour] += int(min(nxt, b) - cur)
+            pgrid[lt.tm_wday][lt.tm_hour].add(name)
+            cur = nxt
     data['heatmap'] = grid
+    data['heatmap_players'] = [[len(s) for s in row] for row in pgrid]
 
     # Lifetime stats per player - active session counted into total_seconds
     data['stats'] = {

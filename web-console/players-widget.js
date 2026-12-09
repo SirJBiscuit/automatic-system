@@ -118,6 +118,7 @@
     var tpsPending = false;     // waiting for a tps output line
     var resStreak = 0;          // consecutive polls over the alert threshold
     var lastResAlert = 0;       // last resource alert timestamp (5min cooldown)
+    var heatSel = null;         // pinned heatmap cell {r,c} (null = auto-show hottest)
     var cmdHistory = [];
     var histIdx = -1;
     var audioCtx = null;
@@ -184,6 +185,28 @@
 
     function fmtDate(ts) {
         return new Date(ts * 1000).toLocaleString();
+    }
+
+    function agoColor(ts) {
+        var sec = Math.max(0, Date.now() / 1000 - ts);
+        if (sec < 3600) return '#22c55e';
+        if (sec < 86400) return '#3b82f6';
+        if (sec < 604800) return '#f59e0b';
+        return '#6b7280';
+    }
+
+    function durColor(sec) {
+        if (sec >= 14400) return '#a855f7';
+        if (sec >= 7200) return '#22c55e';
+        if (sec >= 1800) return '#3b82f6';
+        return '#6b7280';
+    }
+
+    function miniBadge(text, color, title) {
+        return '<span ' + (title ? 'title="' + esc(title) + '" ' : '') +
+            'style="display:inline-block;background:' + color + '26;color:' + color +
+            ';border-radius:3px;padding:0 4px;font-size:8px;font-weight:700;letter-spacing:0.3px;' +
+            'flex-shrink:0;">' + esc(text) + '</span>';
     }
 
     var GEAR_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">' +
@@ -592,6 +615,19 @@
             if (expanded) poll();
             renderPill();
         });
+        pill.addEventListener('mouseover', function (e) {
+            var cell = e.target.closest('[data-act="heatcell"]');
+            var det = pill.querySelector('#pw-hmdetail');
+            if (!cell || !det || !lastData || !lastData.heatmap) return;
+            var r = +cell.getAttribute('data-r'), c = +cell.getAttribute('data-c');
+            var days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+            var secs = lastData.heatmap[r][c] || 0;
+            var ply = lastData.heatmap_players ? lastData.heatmap_players[r][c] : null;
+            det.innerHTML = '<span style="color:#e5e7eb;font-weight:600;">' + days[r] + ' ' + c +
+                ':00–' + (c + 1) + ':00</span> \u00B7 <span style="color:#93c5fd;">' + fmtDur(secs) +
+                '</span> played' + (ply != null ? ' \u00B7 <span style="color:#a78bfa;">' + ply +
+                '</span> ' + (ply === 1 ? 'player' : 'players') : '');
+        });
         document.body.appendChild(pill);
         initResize();
         return pill;
@@ -734,13 +770,16 @@
               'color:#22c55e;border-radius:3px;padding:0 3px;font-size:8px;font-weight:700;letter-spacing:0.5px;">JOIN</span>'
             : '<span style="display:inline-block;min-width:26px;text-align:center;background:rgba(239,68,68,0.15);' +
               'color:#ef4444;border-radius:3px;padding:0 3px;font-size:8px;font-weight:700;letter-spacing:0.5px;">LEFT</span>';
-        var extra = (!join && ev.session_seconds) ? ' \u00B7 ' + fmtDur(ev.session_seconds) : '';
+        var extra = (!join && ev.session_seconds)
+            ? miniBadge(fmtDur(ev.session_seconds), durColor(ev.session_seconds),
+                'Session length ' + fmtDur(ev.session_seconds))
+            : '';
         return '<div style="display:flex;align-items:center;gap:5px;padding:2px 10px;font-size:10px;' +
             'color:#9ca3af;line-height:1.5;" title="' + fmtDate(ev.ts) + '">' + dot + badge +
             '<span style="color:#e5e7eb;font-weight:500;overflow:hidden;text-overflow:ellipsis;' +
-            'white-space:nowrap;">' + esc(ev.name) + '</span>' +
-            '<span style="color:#6b7280;flex-shrink:0;">' + extra + '</span>' +
-            '<span style="margin-left:auto;color:#6b7280;flex-shrink:0;">' + fmtAgo(ev.ts) + '</span></div>';
+            'white-space:nowrap;">' + esc(ev.name) + '</span>' + extra +
+            '<span style="margin-left:auto;color:' + agoColor(ev.ts) + ';flex-shrink:0;">' +
+            fmtAgo(ev.ts) + '</span></div>';
     }
 
     function uiBusy() {
@@ -933,10 +972,12 @@
                             '<span data-act="card" data-name="' + oname + '" title="Player card" ' +
                             'style="color:' + (isOn ? '#e5e7eb' : '#9ca3af') + ';overflow:hidden;' +
                             'text-overflow:ellipsis;white-space:nowrap;cursor:pointer;">' + oname + '</span>' +
-                            '<span style="margin-left:auto;color:#4b5563;font-size:10px;flex-shrink:0;" ' +
-                            'title="Last seen ' + fmtDate(ost.last_seen || 0) + ' \u00B7 ' + fmtDur(ost.total_seconds || 0) +
-                            ' total">' + (isOn ? 'online'
-                                : (playersSort === 'top' ? fmtDur(ost.total_seconds || 0) : fmtAgo(ost.last_seen || 0))) +
+                            '<span style="margin-left:auto;display:flex;gap:4px;align-items:center;flex-shrink:0;">' +
+                            (isOn ? miniBadge('ONLINE', '#22c55e')
+                                : (ost.last_seen ? miniBadge(fmtAgo(ost.last_seen), agoColor(ost.last_seen),
+                                    'Last seen ' + fmtDate(ost.last_seen)) : '')) +
+                            (ost.total_seconds ? miniBadge(fmtDur(ost.total_seconds), durColor(ost.total_seconds),
+                                'Total playtime ' + fmtDur(ost.total_seconds)) : '') +
                             '</span></div>';
                         if (openCard === allNames[on]) histInner += playerCard(allNames[on]);
                     }
@@ -957,30 +998,77 @@
                     html += sectHead('mods', 'MODS', d.mods.length) + sectBody('mods', modInner);
                 }
 
-                // Activity heatmap: weekday x hour presence grid from history
+                // Activity heatmap: interactive weekday x hour grid
                 if (d && d.heatmap) {
                     var hm = d.heatmap;
-                    var hmMax = 0;
+                    var hmp = d.heatmap_players || null;
+                    var days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+                    var hmMax = 0, hmTotal = 0;
+                    var dayTotals = [0, 0, 0, 0, 0, 0, 0];
+                    var topR = 0, topC = 0;
                     for (var r = 0; r < 7; r++) {
-                        for (var col = 0; col < 24; col++) { if (hm[r][col] > hmMax) hmMax = hm[r][col]; }
+                        for (var col = 0; col < 24; col++) {
+                            var v = hm[r][col] || 0;
+                            dayTotals[r] += v;
+                            hmTotal += v;
+                            if (v > hmMax) { hmMax = v; topR = r; topC = col; }
+                        }
                     }
                     if (hmMax > 0) {
-                        var days = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
-                        var hmHtml = '<div style="padding:2px 10px 6px;">';
+                        var sel = heatSel || { r: topR, c: topC };
+                        var selPlay = fmtDur(hm[sel.r][sel.c]);
+                        var selPly = hmp ? hmp[sel.r][sel.c] : null;
+                        var hmHtml = '<div style="padding:3px 10px 6px;">' +
+                            '<div id="pw-hmdetail" style="font-size:9px;color:#9ca3af;padding:0 0 5px;' +
+                            'min-height:12px;letter-spacing:0.2px;">' +
+                            '<span style="color:#e5e7eb;font-weight:600;">' + days[sel.r] + ' ' +
+                            sel.c + ':00–' + (sel.c + 1) + ':00</span> · ' +
+                            '<span style="color:#93c5fd;">' + selPlay + '</span> played' +
+                            (selPly != null ? ' · <span style="color:#a78bfa;">' + selPly + '</span> ' +
+                                (selPly === 1 ? 'player' : 'players') : '') + '</div>';
+                        var busiestDay = dayTotals.indexOf(Math.max.apply(null, dayTotals));
                         for (var hr = 0; hr < 7; hr++) {
+                            var isSelRow = sel.r === hr;
                             hmHtml += '<div style="display:flex;gap:1px;align-items:center;margin-bottom:1px;">' +
-                                '<span style="width:9px;font-size:7px;color:#4b5563;">' + days[hr] + '</span>';
+                                '<span style="width:20px;font-size:7px;color:' +
+                                (isSelRow ? '#93c5fd' : '#4b5563') + ';">' + days[hr] + '</span>';
                             for (var hc = 0; hc < 24; hc++) {
-                                var hv = hm[hr][hc];
-                                hmHtml += '<div title="' + days[hr] + ' ' + hc + ':00 - ' + hv + ' session-hrs" ' +
-                                    'style="width:7px;height:7px;border-radius:1px;background:rgba(59,130,246,' +
-                                    (hv ? (0.12 + 0.85 * hv / hmMax).toFixed(2) : '0.06') + ');"></div>';
+                                var hv = hm[hr][hc] || 0;
+                                var pct = hv / hmMax;
+                                var isSel = sel.r === hr && sel.c === hc;
+                                var colr = hv ? (0.12 + 0.88 * pct).toFixed(2) : '0.06';
+                                hmHtml += '<div data-act="heatcell" data-r="' + hr + '" data-c="' + hc + '" ' +
+                                    'title="' + days[hr] + ' ' + hc + ':00 - ' + fmtDur(hv) + ' played' +
+                                    (hmp ? ' · ' + hmp[hr][hc] + ' players' : '') + '" ' +
+                                    'style="flex:1;height:9px;border-radius:1px;cursor:pointer;' +
+                                    'background:rgba(59,130,246,' + colr + ');' +
+                                    (isSel ? 'outline:1px solid #93c5fd;box-shadow:0 0 4px rgba(147,197,253,0.7);'
+                                        : 'outline:1px solid transparent;') +
+                                    'transition:transform 0.1s;"></div>';
                             }
-                            hmHtml += '</div>';
+                            hmHtml += '<span style="width:26px;text-align:right;font-size:7px;color:' +
+                                (hr === busiestDay ? '#f59e0b;font-weight:700' : '#4b5563') + ';" ' +
+                                'title="' + days[hr] + ' total">' + fmtDur(dayTotals[hr]) + '</span></div>';
                         }
-                        hmHtml += '<div style="display:flex;justify-content:space-between;font-size:7px;' +
-                            'color:#4b5563;padding:2px 0 0 10px;"><span>0:00</span><span>12:00</span><span>23:00</span></div></div>';
-                        html += sectHead('heat', 'ACTIVITY MAP') + sectBody('heat', hmHtml);
+                        hmHtml += '<div style="display:flex;gap:1px;padding:2px 0 0 20px;font-size:7px;' +
+                            'color:#4b5563;"><span style="flex:2;text-align:center;">00</span>' +
+                            '<span style="flex:2;text-align:center;">06</span>' +
+                            '<span style="flex:2;text-align:center;">12</span>' +
+                            '<span style="flex:2;text-align:center;">18</span>' +
+                            '<span style="flex:1;"></span></div>' +
+                            '<div style="display:flex;justify-content:space-between;align-items:center;' +
+                            'padding:4px 0 0;font-size:8px;color:#6b7280;">' +
+                            '<span>Peak <span style="color:#93c5fd;">' + days[topR] + ' ' + topC + ':00</span>' +
+                            ' · Best day <span style="color:#f59e0b;">' + days[busiestDay] + '</span>' +
+                            ' · ' + fmtDur(hmTotal) + ' tracked</span>' +
+                            '<span style="display:flex;align-items:center;gap:2px;" title="Activity scale">' +
+                            '<span style="font-size:7px;color:#4b5563;">quiet</span>' +
+                            '<span style="width:7px;height:7px;border-radius:1px;background:rgba(59,130,246,0.15);"></span>' +
+                            '<span style="width:7px;height:7px;border-radius:1px;background:rgba(59,130,246,0.45);"></span>' +
+                            '<span style="width:7px;height:7px;border-radius:1px;background:rgba(59,130,246,0.75);"></span>' +
+                            '<span style="width:7px;height:7px;border-radius:1px;background:rgba(59,130,246,1);"></span>' +
+                            '<span style="font-size:7px;color:#4b5563;">busy</span></span></div></div>';
+                        html += sectHead('heat', 'ACTIVITY MAP', fmtDur(hmTotal)) + sectBody('heat', hmHtml);
                     }
                 }
 
@@ -1297,6 +1385,11 @@
                             }, 4000);
                         }
                     };
+                    renderPill();
+                } else if (act === 'heatcell') {
+                    var hr2 = +this.getAttribute('data-r'), hc2 = +this.getAttribute('data-c');
+                    heatSel = (heatSel && heatSel.r === hr2 && heatSel.c === hc2)
+                        ? null : { r: hr2, c: hc2 };
                     renderPill();
                 } else if (act === 'sched-edit') {
                     schedEditing = !schedEditing;
