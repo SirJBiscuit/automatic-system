@@ -921,10 +921,21 @@
                 if (online) {
                     var details = d.player_details || [];
                     if (details.length) {
-                        for (var i = 0; i < details.length; i++) rosterInner += playerRow(details[i]);
+                        var rows = '';
+                        for (var i = 0; i < details.length; i++) rows += playerRow(details[i]);
                         if (d.names_limited) {
-                            rosterInner += '<div style="padding:4px 12px;color:#9ca3af;font-size:11px;">+ more (names hidden by server)</div>';
+                            rows += '<div style="padding:4px 12px;color:#9ca3af;font-size:11px;">+ more (names hidden by server)</div>';
                         }
+                        rosterInner = details.length > 5
+                            ? '<div style="position:relative;">' +
+                              '<div class="pw-scroll pw-roster" style="max-height:142px;overflow-y:auto;">' +
+                              rows + '</div>' +
+                              '<div class="pw-rosterfade" style="position:absolute;bottom:0;left:0;right:0;' +
+                              'height:20px;pointer-events:none;display:flex;align-items:flex-end;' +
+                              'justify-content:center;background:linear-gradient(transparent,rgba(17,24,39,0.95));">' +
+                              '<span class="pw-chev" style="font-size:9px;color:#93c5fd;line-height:14px;">\u25BC</span>' +
+                              '</div></div>'
+                            : rows;
                     } else {
                         rosterInner += '<div style="padding:6px 12px;color:#9ca3af;">' +
                             (d.online > 0 ? d.online + ' online (names hidden by server)' : 'No players online') +
@@ -1308,6 +1319,16 @@
         bindActions(w);
         var chatEl = w.querySelector('#pw-chat');
         if (chatEl) chatEl.parentElement.scrollTop = chatEl.parentElement.scrollHeight;
+        var rosterEl = w.querySelector('.pw-roster');
+        if (rosterEl) {
+            var fadeEl = w.querySelector('.pw-rosterfade');
+            var updFade = function () {
+                if (fadeEl) fadeEl.style.opacity =
+                    (rosterEl.scrollTop + rosterEl.clientHeight >= rosterEl.scrollHeight - 4) ? '0' : '1';
+            };
+            rosterEl.addEventListener('scroll', updFade);
+            updFade();
+        }
         w.querySelectorAll('[data-note]').forEach(function (ta) {
             ta.addEventListener('input', function () { setNote(this.getAttribute('data-note'), this.value); });
             ta.addEventListener('click', function (e) { e.stopPropagation(); });
@@ -1936,7 +1957,10 @@
         '.pw-rowh:hover{background:rgba(255,255,255,0.05);}' +
         '.pw-scroll::-webkit-scrollbar{width:5px;}' +
         '.pw-scroll::-webkit-scrollbar-track{background:transparent;}' +
-        '.pw-scroll::-webkit-scrollbar-thumb{background:rgba(255,255,255,0.12);border-radius:3px;}';
+        '.pw-scroll::-webkit-scrollbar-thumb{background:rgba(255,255,255,0.12);border-radius:3px;}' +
+        '@keyframes pwChevron{0%,100%{transform:translateY(0);opacity:.45}50%{transform:translateY(3px);opacity:1}}' +
+        '.pw-chev{display:inline-block;animation:pwChevron 1.1s ease-in-out infinite;}' +
+        '.pw-rosterfade{transition:opacity .25s ease;}';
 
     function toggleHtml(id) {
         return '<label class="pw-toggle"><input type="checkbox" id="' + id + '">' +
