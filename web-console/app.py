@@ -534,16 +534,29 @@ def players_data(server_id):
             sessions.append((open_joins.pop(ev['name']), ev['ts'], ev['name']))
     for name, jt in online_map.items():
         sessions.append((jt, now, name))
+    months = {}
     for a, b, name in sessions:
         cur = a
         while cur < b:
             lt = time.localtime(cur)
             nxt = (cur // 3600 + 1) * 3600
-            grid[lt.tm_wday][lt.tm_hour] += int(min(nxt, b) - cur)
+            seg = int(min(nxt, b) - cur)
+            grid[lt.tm_wday][lt.tm_hour] += seg
             pgrid[lt.tm_wday][lt.tm_hour].add(name)
+            mk = '%04d-%02d' % (lt.tm_year, lt.tm_mon)
+            mg = months.get(mk)
+            if mg is None:
+                mg = months[mk] = ([[0] * 24 for _ in range(7)],
+                                   [[set() for _ in range(24)] for _ in range(7)])
+            mg[0][lt.tm_wday][lt.tm_hour] += seg
+            mg[1][lt.tm_wday][lt.tm_hour].add(name)
             cur = nxt
     data['heatmap'] = grid
     data['heatmap_players'] = [[sorted(s) for s in row] for row in pgrid]
+    data['heatmap_months'] = {
+        mk: {'secs': mg[0], 'players': [[sorted(s) for s in row] for row in mg[1]]}
+        for mk, mg in months.items()
+    }
 
     # Lifetime stats per player - active session counted into total_seconds
     data['stats'] = {

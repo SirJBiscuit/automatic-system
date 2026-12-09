@@ -119,6 +119,10 @@
     var resStreak = 0;          // consecutive polls over the alert threshold
     var lastResAlert = 0;       // last resource alert timestamp (5min cooldown)
     var heatSel = null;         // pinned heatmap cell {r,c} (null = auto-show hottest)
+    var heatMonth = null;       // 'YYYY-MM' for a single month, null = all-time aggregate
+    var heatGridNow = null;     // grids backing the currently-rendered map (month-aware)
+    var heatGridPly = null;
+    var lastRenderedTab = null; // tab shown in last renderPill (scroll resets on switch)
     var cmdHistory = [];
     var histIdx = -1;
     var audioCtx = null;
@@ -618,11 +622,11 @@
         pill.addEventListener('mouseover', function (e) {
             var cell = e.target.closest('[data-act="heatcell"]');
             var det = pill.querySelector('#pw-hmdetail');
-            if (!cell || !det || !lastData || !lastData.heatmap) return;
+            if (!cell || !det || !heatGridNow) return;
             var r = +cell.getAttribute('data-r'), c = +cell.getAttribute('data-c');
             var days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-            var secs = lastData.heatmap[r][c] || 0;
-            var ply = lastData.heatmap_players ? lastData.heatmap_players[r][c] : null;
+            var secs = heatGridNow[r][c] || 0;
+            var ply = heatGridPly ? heatGridPly[r][c] : null;
             det.innerHTML = '<span style="color:#e5e7eb;font-weight:600;">' + days[r] + ' ' + c +
                 ':00–' + (c + 1) + ':00</span> \u00B7 <span style="color:#93c5fd;">' + fmtDur(secs) +
                 '</span> played' + (ply && ply.length ? ' \u00B7 <span style="color:#a78bfa;">' + ply.length +
@@ -1001,10 +1005,18 @@
                     html += sectHead('mods', 'MODS', d.mods.length) + sectBody('mods', modInner);
                 }
 
-                // Activity heatmap: interactive weekday x hour grid
+                // Activity heatmap: interactive weekday x hour grid (month-browsable)
                 if (d && d.heatmap) {
-                    var hm = d.heatmap;
-                    var hmp = d.heatmap_players || null;
+                    var hmMonths = d.heatmap_months || {};
+                    var hmKeys = Object.keys(hmMonths).sort();
+                    var mRec = heatMonth && hmMonths[heatMonth] ? hmMonths[heatMonth] : null;
+                    if (heatMonth && !mRec) heatMonth = null;
+                    var hm = mRec ? mRec.secs : d.heatmap;
+                    var hmp = mRec ? mRec.players : (d.heatmap_players || null);
+                    var mTotal = mRec ? mRec.secs.reduce(function (a2, r2) {
+                        return a2 + r2.reduce(function (b2, v2) { return b2 + v2; }, 0);
+                    }, 0) : 0;
+                    heatGridNow = hm; heatGridPly = hmp;
                     var days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
                     var hmMax = 0, hmTotal = 0;
                     var dayTotals = [0, 0, 0, 0, 0, 0, 0];
@@ -1022,6 +1034,21 @@
                         var selPlay = fmtDur(hm[sel.r][sel.c]);
                         var selPly = hmp ? hmp[sel.r][sel.c] : null;
                         var hmHtml = '<div style="padding:3px 10px 6px;">' +
+                            (hmKeys.length ? '<div style="display:flex;align-items:center;gap:4px;' +
+                            'padding:0 0 4px;">' +
+                            '<button type="button" data-act="hmon" data-dir="-1" ' +
+                            'title="Previous month" style="background:none;border:none;color:#93c5fd;' +
+                            'cursor:pointer;font-size:11px;padding:0 3px;">‹</button>' +
+                            '<span style="flex:1;text-align:center;font-size:8px;color:#9ca3af;">' +
+                            (heatMonth ? heatMonth + ' · ' + fmtDur(mTotal) : 'ALL TIME') +
+                            '</span>' +
+                            '<button type="button" data-act="hmon" data-dir="1" ' +
+                            'title="Next month" style="background:none;border:none;color:#93c5fd;' +
+                            'cursor:pointer;font-size:11px;padding:0 3px;">›</button>' +
+                            (heatMonth ? '<button type="button" data-act="hmon" data-dir="0" ' +
+                            'title="Show all-time" style="background:rgba(59,130,246,0.15);border:none;' +
+                            'color:#93c5fd;cursor:pointer;font-size:8px;border-radius:3px;padding:0 5px;">ALL</button>' : '') +
+                            '</div>' : '') +
                             '<div id="pw-hmdetail" style="font-size:9px;color:#9ca3af;padding:0 0 2px;' +
                             'min-height:12px;letter-spacing:0.2px;">' +
                             '<span style="color:#e5e7eb;font-weight:600;">' + days[sel.r] + ' ' +
@@ -1271,7 +1298,13 @@
             html += '</div>'; // end scroll container
         }
 
+        // Preserve scroll position across re-renders (reset only on tab switch)
+        var oldScroll = w.querySelector('.pw-scroll');
+        var savedTop = (lastRenderedTab === settings.tab && oldScroll) ? oldScroll.scrollTop : 0;
+        lastRenderedTab = settings.tab;
         w.innerHTML = html;
+        var newScroll = w.querySelector('.pw-scroll');
+        if (newScroll && savedTop) newScroll.scrollTop = savedTop;
         bindActions(w);
         var chatEl = w.querySelector('#pw-chat');
         if (chatEl) chatEl.parentElement.scrollTop = chatEl.parentElement.scrollHeight;
@@ -1398,6 +1431,21 @@
                     var hr2 = +this.getAttribute('data-r'), hc2 = +this.getAttribute('data-c');
                     heatSel = (heatSel && heatSel.r === hr2 && heatSel.c === hc2)
                         ? null : { r: hr2, c: hc2 };
+                    renderPill();
+                } else if (act === 'hmon') {
+                    var keys = lastData && lastData.heatmap_months
+                        ? Object.keys(lastData.heatmap_months).sort() : [];
+                    var dir = +this.getAttribute('data-dir');
+                    var i = keys.indexOf(heatMonth);
+                    if (dir === 0 || !keys.length) {
+                        heatMonth = null;
+                    } else if (dir > 0) {
+                        // newest month -> back to all-time
+                        heatMonth = (i === -1 || i === keys.length - 1) ? keys[0] : keys[i + 1];
+                    } else {
+                        heatMonth = i <= 0 ? keys[keys.length - 1] : keys[i - 1];
+                    }
+                    heatSel = null;
                     renderPill();
                 } else if (act === 'sched-edit') {
                     schedEditing = !schedEditing;
