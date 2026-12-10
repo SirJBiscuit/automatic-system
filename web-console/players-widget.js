@@ -820,13 +820,18 @@
             '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">' +
             '<img src="https://minotar.net/helm/' + encodeURIComponent(safe) + '/32.png" width="32" height="32" ' +
             'alt="" style="border-radius:6px;" onerror="this.style.display=\'none\'">' +
-            '<div><div style="font-weight:700;font-size:12px;color:#e5e7eb;">' + safe + '</div>' +
+            '<div style="flex:1;min-width:0;"><div data-act="card" data-name="' + safe + '" ' +
+            'title="Close card" style="font-weight:700;font-size:12px;color:#e5e7eb;cursor:pointer;">' +
+            safe + '</div>' +
             '<div style="font-size:10px;">' + (joined
                 ? '<span style="color:#22c55e;">\u25CF ONLINE' +
                   (joined.seconds != null ? ' \u00B7 ' + fmtDur(joined.seconds) + ' session' : '') + '</span>'
                 : '<span style="color:#6b7280;">\u25CF OFFLINE' +
                   (st.last_seen ? ' \u00B7 seen ' + fmtAgo(st.last_seen) : '') + '</span>') +
-            '</div></div></div>' +
+            '</div></div>' +
+            '<button type="button" data-act="card" data-name="' + safe + '" title="Close card" ' +
+            'style="flex-shrink:0;background:none;border:none;color:#6b7280;cursor:pointer;' +
+            'font-size:13px;padding:2px 4px;line-height:1;">&times;</button></div>' +
             stat('Joins', st.joins != null ? st.joins : '—') +
             stat('Total playtime', st.total_seconds != null ? fmtDur(st.total_seconds) : '—') +
             stat('Avg session', st.joins && st.total_seconds ? fmtDur(st.total_seconds / st.joins) : '—') +
@@ -1154,7 +1159,7 @@
                         var oname = esc(allNames[on]);
                         var ost = d.stats[allNames[on]];
                         var isOn = onlineSet.indexOf(allNames[on]) !== -1;
-                        histInner += '<div class="pw-rowh" style="display:flex;align-items:center;gap:6px;' +
+                        histInner += '<div class="pw-rowh pw-no-toggle" style="display:flex;align-items:center;gap:6px;' +
                             'padding:2px 10px;font-size:11px;border-radius:4px;">' +
                             '<span style="width:6px;height:6px;border-radius:50%;flex-shrink:0;background:' +
                             (isOn ? '#22c55e;box-shadow:0 0 4px #22c55e;' : '#4b5563') + ';"></span>' +
@@ -1674,7 +1679,7 @@
                     }
                     openCard = openCard === name ? null : name;
                     openMenu = null;
-                    renderPill();
+                    renderPill(true);
                 } else if (act === 'watch') {
                     var curTag = getTags()[name];
                     setTag(name, curTag === 'watch' ? '' : 'watch');
