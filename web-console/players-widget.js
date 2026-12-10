@@ -34,6 +34,13 @@
         optPosition: 'bl',
         milestones: true,
         resAlert: true,
+        watchAlerts: true,
+        soundTheme: 'chime',
+        soundVol: 1,
+        autoCompact: false,
+        showTimeline: true,
+        showIdle: true,
+        autoTps: false,
         tab: 'players',      // players | activity | cmds | admin
         collapse: {},        // {sectionKey: true} collapsed sections
         width: 260
@@ -116,6 +123,22 @@
     var optFlash = null;        // 'ok' | 'fail' | null
     var tpsResult = null;       // {text, ts} last captured TPS line
     var tpsPending = false;     // waiting for a tps output line
+    var tpsHist = null;         // [{ts,v}] persisted TPS samples (lazy-loaded)
+    var tpsAutoCount = 0;       // poll counter for auto-TPS (every 6th poll = ~60s)
+
+    function tpsHistGet() {
+        if (tpsHist === null) {
+            try { tpsHist = JSON.parse(localStorage.getItem('pw_tps_' + serverId) || '[]') || []; }
+            catch { tpsHist = []; }
+        }
+        return tpsHist;
+    }
+
+    function tpsHistPush(v) {
+        tpsHistGet().push({ ts: Date.now(), v: v });
+        if (tpsHist.length > 48) tpsHist = tpsHist.slice(-48);
+        try { localStorage.setItem('pw_tps_' + serverId, JSON.stringify(tpsHist)); } catch { /* full */ }
+    }
     var resStreak = 0;          // consecutive polls over the alert threshold
     var lastResAlert = 0;       // last resource alert timestamp (5min cooldown)
     var heatSel = null;         // pinned heatmap cell {r,c} (null = auto-show hottest)
@@ -123,6 +146,47 @@
     var heatGridNow = null;     // grids backing the currently-rendered map (month-aware)
     var heatGridPly = null;
     var lastRenderedTab = null; // tab shown in last renderPill (scroll resets on switch)
+    var autoHidden = false;     // auto-compact while the panel tab is unfocused
+    var pillHover = false;      // mouse over pill (overrides autoHidden)
+    var lastActMap = {};        // name -> last activity ts (join or chat), per render
+
+    // ---- player tags (per-server, localStorage) ----
+    var PLAYER_TAGS = {
+        vip:   { label: 'VIP',   color: '#22c55e' },
+        staff: { label: 'STAFF', color: '#3b82f6' },
+        watch: { label: 'WATCH', color: '#f59e0b' },
+        toxic: { label: 'TOXIC', color: '#ef4444' }
+    };
+
+    function getTags() {
+        try { return JSON.parse(localStorage.getItem('pw_tags_' + serverId) || '{}') || {}; }
+        catch { return {}; }
+    }
+
+    function setTag(name, tag) {
+        var t = getTags();
+        if (tag && PLAYER_TAGS[tag]) t[name] = tag; else delete t[name];
+        try { localStorage.setItem('pw_tags_' + serverId, JSON.stringify(t)); } catch { /* full */ }
+    }
+
+    function tagBadge(name) {
+        var t = PLAYER_TAGS[(getTags() || {})[name]];
+        return t ? miniBadge(t.label, t.color, 'Tag: ' + t.label) : '';
+    }
+
+    function nameColor(n) {
+        var h = 0;
+        for (var i = 0; i < n.length; i++) h = (h * 31 + n.charCodeAt(i)) >>> 0;
+        return 'hsl(' + (h % 360) + ',70%,55%)';
+    }
+
+    // ---- sound themes ----
+    var SOUND_THEMES = {
+        chime:  { j: [660, 880],        l: [440, 330],   type: 'sine' },
+        arcade: { j: [523, 784, 1047],  l: [784, 523],   type: 'square' },
+        soft:   { j: [523, 659],        l: [392, 330],   type: 'sine' },
+        bell:   { j: [880, 1109],       l: [659, 494],   type: 'triangle' }
+    };
     var cmdHistory = [];
     var histIdx = -1;
     var audioCtx = null;
@@ -234,16 +298,26 @@
     document.addEventListener('pointerdown', unlockAudio);
     document.addEventListener('keydown', unlockAudio);
 
-    function tone(freq, dur, delay) {
+    function updCompact() {
+        var c = !!(settings.autoCompact && (document.hidden || !document.hasFocus()));
+        if (c !== autoHidden) { autoHidden = c; renderPill(); }
+    }
+    document.addEventListener('visibilitychange', updCompact);
+    window.addEventListener('blur', updCompact);
+    window.addEventListener('focus', updCompact);
+
+    function tone(freq, dur, delay, type) {
         try {
             if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
             if (audioCtx.state === 'suspended') audioCtx.resume();
             var osc = audioCtx.createOscillator();
             var gain = audioCtx.createGain();
-            osc.type = 'sine';
+            var th = SOUND_THEMES[settings.soundTheme] || SOUND_THEMES.chime;
+            osc.type = type || th.type;
             osc.frequency.value = freq;
             var t = audioCtx.currentTime + (delay || 0);
-            gain.gain.setValueAtTime(0.12, t);
+            var vol = 0.12 * (settings.soundVol != null ? settings.soundVol : 1);
+            gain.gain.setValueAtTime(vol, t);
             gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
             osc.connect(gain).connect(audioCtx.destination);
             osc.start(t);
@@ -251,12 +325,19 @@
         } catch { /* audio unavailable */ }
     }
 
-    function soundJoin() { tone(660, 0.15); tone(880, 0.2, 0.12); }
-    function soundLeave() { tone(440, 0.15); tone(330, 0.2, 0.12); }
+    function soundJoin() {
+        var j = (SOUND_THEMES[settings.soundTheme] || SOUND_THEMES.chime).j;
+        j.forEach(function (f, i) { tone(f, 0.18, i * 0.12); });
+    }
+    function soundLeave() {
+        var l = (SOUND_THEMES[settings.soundTheme] || SOUND_THEMES.chime).l;
+        l.forEach(function (f, i) { tone(f, 0.18, i * 0.12); });
+    }
+    function soundWatch() { tone(880, 0.1); tone(1100, 0.1, 0.08); tone(1320, 0.18, 0.16); }
 
-    function flashPill() {
+    function flashPill(color) {
         if (!pill) return;
-        pill.style.boxShadow = '0 0 14px rgba(34,197,94,0.7)';
+        pill.style.boxShadow = '0 0 14px ' + (color || 'rgba(34,197,94,0.7)');
         setTimeout(function () { if (pill) pill.style.boxShadow = '0 4px 12px rgba(0,0,0,0.4)'; }, 1200);
     }
 
@@ -298,6 +379,8 @@
                             if (tpsPending && /\bTPS\b|ticks per second/i.test(line)) {
                                 tpsPending = false;
                                 tpsResult = { text: line.replace(/\[[^\]]*\]\s*/g, '').trim(), ts: Date.now() };
+                                var tm = tpsResult.text.match(/(\d+(?:\.\d+)?)/);
+                                if (tm) tpsHistPush(parseFloat(tm[1]));
                                 renderOpt();
                             }
                             // in-game chat: "<Name> message" (vanilla + most chat plugins)
@@ -619,6 +702,14 @@
             if (expanded) poll();
             renderPill();
         });
+        pill.addEventListener('mouseenter', function () {
+            if (!pillHover && autoHidden) { pillHover = true; renderPill(); }
+            pillHover = true;
+        });
+        pill.addEventListener('mouseleave', function () {
+            pillHover = false;
+            if (autoHidden) renderPill();
+        });
         pill.addEventListener('mouseover', function (e) {
             var cell = e.target.closest('[data-act="heatcell"]');
             var det = pill.querySelector('#pw-hmdetail');
@@ -670,6 +761,9 @@
         var time = detail.seconds != null ? fmtDur(detail.seconds) : '';
         var menuOpen = openMenu === detail.name;
         var cardOpen = openCard === detail.name;
+        var isWatch = getTags()[detail.name] === 'watch';
+        var idleSec = settings.showIdle && lastActMap[detail.name]
+            ? Math.max(0, Date.now() / 1000 - lastActMap[detail.name]) : 0;
 
         var html = '<div style="display:flex;align-items:center;gap:7px;padding:4px 10px;" class="pw-no-toggle">' +
             (settings.heads
@@ -677,10 +771,18 @@
                   'width="20" height="20" alt="" style="border-radius:4px;flex-shrink:0;" ' +
                   'onerror="this.style.display=\'none\'">'
                 : '') +
-            '<span data-act="card" data-name="' + safe + '" title="Player card" style="overflow:hidden;' +
-            'text-overflow:ellipsis;white-space:nowrap;cursor:pointer;' +
-            (cardOpen ? 'color:#93c5fd;' : '') + '">' + safe + '</span>' +
-            '<span style="margin-left:auto;color:#9ca3af;font-size:11px;flex-shrink:0;">' + time + '</span>' +
+            '<span data-act="card" data-name="' + safe + '" title="Player card (shift+click = quick msg)" ' +
+            'style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;' +
+            (cardOpen ? 'color:#93c5fd;' : '') + '">' + safe + '</span>' + tagBadge(detail.name) +
+            '<span style="margin-left:auto;display:flex;gap:4px;align-items:center;flex-shrink:0;">' +
+            (idleSec > 600 ? miniBadge('IDLE ' + fmtDur(idleSec), '#6b7280',
+                'No join/chat activity for ' + fmtDur(idleSec)) : '') +
+            (time ? miniBadge('SES ' + time, durColor(detail.seconds),
+                'Session time - online for ' + time) : '') + '</span>' +
+            '<button type="button" data-act="watch" data-name="' + safe + '" title="' +
+            (isWatch ? 'Unwatch - stop join alerts' : 'Watch - alert me when they join') + '" style="' +
+            'flex-shrink:0;background:none;border:none;cursor:pointer;font-size:12px;padding:0 2px;' +
+            'color:' + (isWatch ? '#f59e0b' : '#4b5563') + ';">' + (isWatch ? '★' : '☆') + '</button>' +
             '<button type="button" data-act="menu" data-name="' + safe + '" title="Commands" style="' +
             'flex-shrink:0;font-size:9px;font-weight:700;padding:2px 6px;border-radius:5px;' +
             'border:1px solid rgba(255,255,255,0.15);cursor:pointer;color:#93c5fd;' +
@@ -737,11 +839,59 @@
                   esc(d.uuids[name]) + '</div>'
                 : '') +
             sessionHistory(name) +
+            '<div style="font-size:9px;color:#6b7280;margin:6px 0 2px;letter-spacing:0.5px;">TAG</div>' +
+            '<div style="display:flex;gap:3px;flex-wrap:wrap;margin-bottom:4px;">' +
+            Object.keys(PLAYER_TAGS).map(function (k) {
+                var t = PLAYER_TAGS[k];
+                var on = getTags()[name] === k;
+                return '<button type="button" data-act="tag" data-tag="' + k + '" data-name="' + safe +
+                    '" style="font-size:8px;font-weight:700;padding:1px 6px;border-radius:4px;cursor:pointer;' +
+                    'letter-spacing:0.3px;border:1px solid ' + t.color + ';' +
+                    'background:' + (on ? t.color : t.color + '22') + ';' +
+                    'color:' + (on ? '#0b1220' : t.color) + ';">' + t.label + '</button>';
+            }).join('') +
+            '<button type="button" data-act="tag" data-tag="" data-name="' + safe + '" ' +
+            'title="Clear tag" style="font-size:8px;padding:1px 5px;border-radius:4px;cursor:pointer;' +
+            'border:1px solid rgba(255,255,255,0.15);background:none;color:#6b7280;">×</button></div>' +
+            '<button type="button" data-act="report" data-name="' + safe + '" title="Copy player report" ' +
+            'style="width:100%;font-size:8px;font-weight:700;padding:3px;border-radius:4px;cursor:pointer;' +
+            'border:1px solid rgba(255,255,255,0.15);background:rgba(255,255,255,0.05);color:#9ca3af;' +
+            'margin-bottom:2px;">COPY REPORT</button>' +
             '<div style="font-size:9px;color:#6b7280;margin:6px 0 2px;letter-spacing:0.5px;">NOTES</div>' +
             '<textarea data-note="' + safe + '" rows="2" placeholder="Private admin notes..." ' +
             'style="width:100%;box-sizing:border-box;background:#1f2937;color:#e5e7eb;font-size:11px;' +
             'border:1px solid rgba(255,255,255,0.15);border-radius:6px;padding:5px 7px;resize:vertical;">' +
             esc(getNote(name)) + '</textarea></div>';
+    }
+
+    function buildReport(name) {
+        var d = lastData || {};
+        var st = (d.stats && d.stats[name]) || {};
+        var joined = (d.player_details || []).filter(function (p) { return p.name === name; })[0];
+        var tag = (PLAYER_TAGS[getTags()[name]] || {}).label || 'none';
+        var lines = [
+            '=== PLAYER REPORT: ' + name + ' ===',
+            'Status:        ' + (joined ? 'ONLINE (session ' + fmtDur(joined.seconds) + ')' : 'OFFLINE'),
+            'Tag:           ' + tag,
+            'UUID:          ' + (d.uuids && d.uuids[name] ? d.uuids[name] : 'n/a'),
+            'Joins:         ' + (st.joins != null ? st.joins : 'n/a'),
+            'Total playtime:' + ' ' + (st.total_seconds != null ? fmtDur(st.total_seconds) : 'n/a'),
+            'Avg session:   ' + (st.joins && st.total_seconds ? fmtDur(st.total_seconds / st.joins) : 'n/a'),
+            'Today:         ' + (st.today_seconds != null ? fmtDur(st.today_seconds) : 'n/a'),
+            'First seen:    ' + (st.first_seen ? fmtDate(st.first_seen) : 'n/a'),
+            'Last seen:     ' + (st.last_seen ? fmtDate(st.last_seen) : 'n/a'),
+            'Played w/others:' + ' ' + (st.last_together ? fmtDate(st.last_together) : 'n/a')
+        ];
+        var sess = [];
+        (d.log || []).slice().reverse().forEach(function (ev) {
+            if (ev.name !== name || sess.length >= 5) return;
+            sess.push('  ' + fmtDate(ev.ts) + '  ' + (ev.event === 'join' ? 'JOIN' :
+                'LEFT (session ' + fmtDur(ev.session_seconds) + ')'));
+        });
+        if (sess.length) lines.push('Recent sessions:', sess.join('\n'));
+        var note = getNote(name);
+        if (note) lines.push('Admin notes:   ' + note);
+        return lines.join('\n');
     }
 
     function sessionHistory(name) {
@@ -858,7 +1008,7 @@
             '<span style="color:#9ca3af;font-size:10px;transition:transform .2s ease;display:inline-block;' +
             'transform:rotate(' + (expanded ? '180deg' : '0deg') + ');">\u25BC</span></div>';
 
-        if (expanded) {
+        if (expanded && !(autoHidden && !pillHover)) {
             // Confirm dialog - visible on every tab
             if (confirmState) {
                 html += '<div class="pw-no-toggle pw-fadein" style="margin:6px 10px 0;padding:8px 10px;' +
@@ -915,6 +1065,27 @@
                 if (spark) {
                     html += '<div class="pw-no-toggle" style="padding:0 10px 4px;opacity:0.9;">' + spark + '</div>';
                 }
+
+                // Last-activity map for idle badges: last join or chat per player
+                lastActMap = {};
+                if (d && d.log) {
+                    for (var la = 0; la < d.log.length; la++) {
+                        var lev = d.log[la];
+                        if (lev.ts && (!lastActMap[lev.name] || lev.ts > lastActMap[lev.name])) {
+                            lastActMap[lev.name] = lev.ts;
+                        }
+                    }
+                }
+                for (var lc = 0; lc < chatLog.length; lc++) {
+                    var cm = chatLog[lc];
+                    if (!lastActMap[cm.name] || cm.ts > lastActMap[cm.name]) lastActMap[cm.name] = cm.ts;
+                }
+                (d && d.player_details ? d.player_details : []).forEach(function (p) {
+                    if (p.seconds != null) {
+                        var jt = Date.now() / 1000 - p.seconds;
+                        if (!lastActMap[p.name] || jt > lastActMap[p.name]) lastActMap[p.name] = jt;
+                    }
+                });
 
                 // CURRENT roster
                 var rosterInner = '';
@@ -990,11 +1161,12 @@
                             '<span data-act="card" data-name="' + oname + '" title="Player card" ' +
                             'style="color:' + (isOn ? '#e5e7eb' : '#9ca3af') + ';overflow:hidden;' +
                             'text-overflow:ellipsis;white-space:nowrap;cursor:pointer;">' + oname + '</span>' +
+                            tagBadge(allNames[on]) +
                             '<span style="margin-left:auto;display:flex;gap:4px;align-items:center;flex-shrink:0;">' +
                             (isOn ? miniBadge('ONLINE', '#22c55e')
-                                : (ost.last_seen ? miniBadge(fmtAgo(ost.last_seen), agoColor(ost.last_seen),
+                                : (ost.last_seen ? miniBadge('LAST ' + fmtAgo(ost.last_seen), agoColor(ost.last_seen),
                                     'Last seen ' + fmtDate(ost.last_seen)) : '')) +
-                            (ost.total_seconds ? miniBadge(fmtDur(ost.total_seconds), durColor(ost.total_seconds),
+                            (ost.total_seconds ? miniBadge('TOT ' + fmtDur(ost.total_seconds), durColor(ost.total_seconds),
                                 'Total playtime ' + fmtDur(ost.total_seconds)) : '') +
                             '</span></div>';
                         if (openCard === allNames[on]) histInner += playerCard(allNames[on]);
@@ -1119,6 +1291,67 @@
                 }
 
             } else if (settings.tab === 'activity') {
+
+                // TODAY timeline: per-player online windows on a 24h strip
+                if (settings.showTimeline && d && d.log) {
+                    var nowS = Date.now() / 1000;
+                    var day = new Date();
+                    day.setHours(0, 0, 0, 0);
+                    var dayStart = day.getTime() / 1000;
+                    var openJoins2 = {};
+                    var win = {};
+                    for (var te = 0; te < d.log.length; te++) {
+                        var ev2 = d.log[te];
+                        if (!ev2.ts || ev2.ts < dayStart) continue;
+                        if (ev2.event === 'join') openJoins2[ev2.name] = ev2.ts;
+                        else if (ev2.event === 'leave' && openJoins2[ev2.name]) {
+                            (win[ev2.name] = win[ev2.name] || []).push([openJoins2[ev2.name], ev2.ts]);
+                            delete openJoins2[ev2.name];
+                        }
+                    }
+                    (d.player_details || []).forEach(function (p) {
+                        var start = p.seconds != null ? Math.max(dayStart, nowS - p.seconds)
+                            : (openJoins2[p.name] || nowS);
+                        (win[p.name] = win[p.name] || []).push([start, nowS]);
+                        delete openJoins2[p.name];
+                    });
+                    for (var nm2 in openJoins2) {
+                        (win[nm2] = win[nm2] || []).push([Math.max(dayStart, openJoins2[nm2]), nowS]);
+                    }
+                    var tn = Object.keys(win).sort(function (a2, b2) {
+                        var ta = 0, tb = 0;
+                        win[a2].forEach(function (s) { ta += s[1] - s[0]; });
+                        win[b2].forEach(function (s) { tb += s[1] - s[0]; });
+                        return tb - ta;
+                    }).slice(0, 8);
+                    if (tn.length) {
+                        var tlInner = '';
+                        tn.forEach(function (pn) {
+                            var segs = '';
+                            win[pn].forEach(function (s) {
+                                var l = Math.max(0, (s[0] - dayStart) / 86400 * 100);
+                                var wd = Math.max(0.8, (s[1] - s[0]) / 86400 * 100);
+                                segs += '<div title="' + fmtClock(s[0]) + ' - ' + fmtClock(s[1]) + ' (' +
+                                    fmtDur(s[1] - s[0]) + ')" style="position:absolute;left:' + l.toFixed(1) +
+                                    '%;width:' + wd.toFixed(1) + '%;top:0;bottom:0;border-radius:2px;' +
+                                    'background:' + nameColor(pn) + ';"></div>';
+                            });
+                            var tot = 0;
+                            win[pn].forEach(function (s) { tot += s[1] - s[0]; });
+                            tlInner += '<div style="display:flex;align-items:center;gap:5px;padding:2px 10px;">' +
+                                '<span style="width:52px;font-size:9px;color:#d1d5db;overflow:hidden;' +
+                                'text-overflow:ellipsis;white-space:nowrap;">' + esc(pn) + '</span>' +
+                                '<div style="flex:1;position:relative;height:9px;border-radius:3px;' +
+                                'background:rgba(255,255,255,0.05);">' + segs + '</div>' +
+                                '<span style="width:30px;text-align:right;font-size:8px;color:#6b7280;">' +
+                                fmtDur(tot) + '</span></div>';
+                        });
+                        tlInner += '<div style="display:flex;justify-content:space-between;padding:2px 10px 4px ' +
+                            '67px;font-size:7px;color:#4b5563;"><span>12am</span><span>6am</span>' +
+                            '<span>12pm</span><span>6pm</span><span>now</span></div>';
+                        html += sectHead('today', 'TODAY', tn.length) + sectBody('today', tlInner);
+                    }
+                }
 
                 var chatInner = '';
                 if (chatLog.length) {
@@ -1248,6 +1481,27 @@
                                   'style="width:45px;background:#1f2937;color:#e5e7eb;border:1px solid ' +
                                   'rgba(255,255,255,0.15);border-radius:4px;padding:1px 4px;font-size:10px;"> hours') +
                             '</div>' +
+                            (function () {
+                                // Peak-hours hint: how busy is the chosen hour historically?
+                                if (sched.mode !== 'daily' || !d || !d.heatmap || !sched.time) return '';
+                                var schH = parseInt(sched.time.split(':')[0], 10);
+                                var colT = 0, mx = 1;
+                                for (var pr = 0; pr < 7; pr++) {
+                                    colT += d.heatmap[pr][schH] || 0;
+                                    for (var pc = 0; pc < 24; pc++) {
+                                        if (d.heatmap[pr][pc] > mx) mx = d.heatmap[pr][pc];
+                                    }
+                                }
+                                var pct = colT / (mx * 7);
+                                var lab = pct > 0.5 ? ['HOT', '#ef4444'] : pct > 0.2 ? ['WARM', '#f59e0b'] : ['QUIET', '#22c55e'];
+                                return '<div style="display:flex;align-items:center;gap:5px;margin-bottom:6px;' +
+                                    'font-size:8px;color:#6b7280;" title="Historical activity in this hour slot">' +
+                                    miniBadge(lab[0] + ' HOUR', lab[1],
+                                        fmtDur(colT) + ' of playtime recorded in the ' + schH + ':00 hour') +
+                                    '<span>' + fmtDur(colT) + ' played in this slot' +
+                                    (lab[0] === 'QUIET' ? ' - good restart window' : ' - players are often on') +
+                                    '</span></div>';
+                            })() +
                             '<div style="display:flex;align-items:center;gap:4px;margin-bottom:6px;">' +
                             '<span style="color:#6b7280;">Warn:</span>' +
                             [10, 5, 1].map(function (m) {
@@ -1409,9 +1663,34 @@
                     playersSort = this.getAttribute('data-mode');
                     renderPill();
                 } else if (act === 'card') {
+                    if (e.shiftKey && name) {
+                        // Shift+click: straight to message mode
+                        inputMode = { label: 'Message ' + name, cmd: 'msg ' + name + ' {text}', needs: 'text' };
+                        settings.tab = 'cmds';
+                        renderPill();
+                        var mi = pill && pill.querySelector('#pw-msg-input');
+                        if (mi) mi.focus();
+                        return;
+                    }
                     openCard = openCard === name ? null : name;
                     openMenu = null;
                     renderPill();
+                } else if (act === 'watch') {
+                    var curTag = getTags()[name];
+                    setTag(name, curTag === 'watch' ? '' : 'watch');
+                    if (curTag !== 'watch' && settings.notifySound) soundWatch();
+                    renderPill();
+                } else if (act === 'tag') {
+                    setTag(name, this.getAttribute('data-tag'));
+                    renderPill();
+                } else if (act === 'report') {
+                    var rep = buildReport(name);
+                    if (rep && navigator.clipboard) {
+                        navigator.clipboard.writeText(rep);
+                        this.textContent = 'COPIED';
+                        var btn2 = this;
+                        setTimeout(function () { btn2.textContent = 'COPY REPORT'; }, 1500);
+                    }
                 } else if (act === 'goto') {
                     window.location.href = '/server/' + this.getAttribute('data-srv');
                 } else if (act === 'bcast') {
@@ -1679,6 +1958,20 @@
                 html += '<div class="pw-no-toggle" style="padding:3px 12px;font-size:10px;color:#86efac;">' +
                     esc(tpsResult.text) + '</div>';
             }
+            var th = tpsHistGet();
+            if (th.length > 1) {
+                var tp = th.map(function (p, i) {
+                    return (i / (th.length - 1) * 100).toFixed(1) + ',' +
+                        (24 - Math.min(20, p.v) / 20 * 20).toFixed(1);
+                }).join(' ');
+                var dips = th.filter(function (p) { return p.v < 15; }).length;
+                html += '<div class="pw-no-toggle" style="padding:0 12px 4px;" title="TPS history (20 = perfect)' +
+                    (dips ? ' - ' + dips + ' dips below 15' : '') + '">' +
+                    '<svg viewBox="0 0 100 26" preserveAspectRatio="none" style="width:100%;height:26px;display:block;">' +
+                    '<line x1="0" y1="6" x2="100" y2="6" stroke="rgba(255,255,255,0.08)" stroke-dasharray="2,2"/>' +
+                    '<polyline points="0,26 ' + tp + ' 100,26" fill="rgba(134,239,172,0.12)" stroke="none"/>' +
+                    '<polyline points="' + tp + '" fill="none" stroke="#86efac" stroke-width="1.5"/></svg></div>';
+            }
 
             html += '<div class="pw-no-toggle" style="border-top:1px solid rgba(255,255,255,0.08);padding:7px 10px;">' +
                 '<div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;">' +
@@ -1755,6 +2048,10 @@
     function pollOpt() {
         if (!serverId || !settings.optVisible) return;
         checkAutoClean();
+        if (settings.autoTps && lastData && lastData.is_mc !== false && ++tpsAutoCount % 6 === 0) {
+            tpsPending = true;
+            sendCommand('tps');
+        }
         fetch('/api/client/servers/' + serverId + '/resources', {
             credentials: 'same-origin',
             headers: { 'Accept': 'application/json' }
@@ -1838,6 +2135,13 @@
             if (joined.length) {
                 if (settings.notifySound) soundJoin();
                 flashPill();
+                if (settings.watchAlerts) {
+                    var tg = getTags();
+                    if (joined.some(function (n) { return tg[n] === 'watch'; })) {
+                        soundWatch();
+                        flashPill('rgba(245,158,11,0.85)');
+                    }
+                }
             } else if (left.length && settings.notifySound) {
                 soundLeave();
             }
@@ -2022,12 +2326,24 @@
             settingRow('Show command bar', toggleHtml('pw-showcmds')) +
             settingRow('Show auto-restart', toggleHtml('pw-showsched')) +
             settingRow('Join/leave sounds', toggleHtml('pw-sound')) +
+            settingRow('Sound theme', '<select id="pw-stheme" style="background:#1f2937;color:#e5e7eb;' +
+                'border:1px solid rgba(255,255,255,0.15);border-radius:5px;padding:2px 5px;font-size:10px;">' +
+                Object.keys(SOUND_THEMES).map(function (k) {
+                    return '<option value="' + k + '">' + k + '</option>';
+                }).join('') + '</select>') +
+            settingRow('Sound volume', '<input id="pw-svol" type="range" min="0" max="100" ' +
+                'style="width:90px;" title="Volume">') +
+            settingRow('Watch alerts (\u2605 players)', toggleHtml('pw-watch')) +
+            settingRow('Show today timeline', toggleHtml('pw-timeline')) +
+            settingRow('Show idle badges', toggleHtml('pw-idle')) +
+            settingRow('Compact when unfocused', toggleHtml('pw-compact')) +
             settingRow('Milestone broadcasts', toggleHtml('pw-milestones')) +
 
             '<div style="font-size:11px;font-weight:700;letter-spacing:1px;color:#9ca3af;padding:12px 0 2px;">OPTIMIZATION WIDGET</div>' +
 
             settingRow('Show widget', toggleHtml('pw-optvisible')) +
             settingRow('Resource alerts (>90%)', toggleHtml('pw-resalert')) +
+            settingRow('Auto TPS check (60s)', toggleHtml('pw-autotps')) +
             settingRow('Position', '<div style="display:flex;gap:4px;">' + ['tl', 'tr', 'bl', 'br'].map(function (p) {
                 return '<button type="button" data-opos="' + p + '" class="pw-opos-btn" style="' +
                     'width:34px;height:30px;border-radius:6px;border:1px solid rgba(255,255,255,0.15);' +
@@ -2103,6 +2419,36 @@
             settings.resAlert = this.checked;
             applySettings();
         });
+        modal.querySelector('#pw-watch').addEventListener('change', function () {
+            settings.watchAlerts = this.checked;
+            applySettings();
+        });
+        modal.querySelector('#pw-timeline').addEventListener('change', function () {
+            settings.showTimeline = this.checked;
+            applySettings();
+        });
+        modal.querySelector('#pw-idle').addEventListener('change', function () {
+            settings.showIdle = this.checked;
+            applySettings();
+        });
+        modal.querySelector('#pw-compact').addEventListener('change', function () {
+            settings.autoCompact = this.checked;
+            applySettings();
+            updCompact();
+        });
+        modal.querySelector('#pw-autotps').addEventListener('change', function () {
+            settings.autoTps = this.checked;
+            applySettings();
+        });
+        modal.querySelector('#pw-stheme').addEventListener('change', function () {
+            settings.soundTheme = this.value;
+            applySettings();
+            if (settings.notifySound) soundJoin();
+        });
+        modal.querySelector('#pw-svol').addEventListener('input', function () {
+            settings.soundVol = this.value / 100;
+            applySettings();
+        });
         modal.querySelector('#pw-optvisible').addEventListener('change', function () {
             settings.optVisible = this.checked;
             if (this.checked && serverId) {
@@ -2153,6 +2499,13 @@
         modal.querySelector('#pw-optvisible').checked = settings.optVisible;
         modal.querySelector('#pw-milestones').checked = settings.milestones;
         modal.querySelector('#pw-resalert').checked = settings.resAlert;
+        modal.querySelector('#pw-watch').checked = settings.watchAlerts;
+        modal.querySelector('#pw-timeline').checked = settings.showTimeline;
+        modal.querySelector('#pw-idle').checked = settings.showIdle;
+        modal.querySelector('#pw-compact').checked = settings.autoCompact;
+        modal.querySelector('#pw-autotps').checked = settings.autoTps;
+        modal.querySelector('#pw-stheme').value = settings.soundTheme;
+        modal.querySelector('#pw-svol').value = Math.round((settings.soundVol != null ? settings.soundVol : 1) * 100);
         modal.querySelectorAll('.pw-opos-btn').forEach(function (btn) {
             var active = btn.getAttribute('data-opos') === settings.optPosition;
             btn.style.background = active ? '#2563eb' : 'rgba(255,255,255,0.05)';
